@@ -78,35 +78,6 @@ The table below shows how the current server collection is distributed across co
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
-## 📥 Download Server Data
-
-| Resource | Description |
-|:--|:--|
-| [servers.json](https://cdn.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/servers.json) | Complete server database |
-| [servers_meta.json](https://cdn.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/servers_meta.json) | Server metadata and statistics |
-| [configs/](https://github.com/UrRaihanX/OneVpnServer/tree/data/configs) | Individual OpenVPN configuration files |
-
-**CDN base URL**
-
-`https://cdn.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data`
-
-## 🧭 Data Sources
-
-- [VPNGate](https://www.vpngate.net/)
-- [RiseupVPN](https://riseup.net/vpn)
-- [OVPN Configs Scraper](https://github.com/fox3000foxy/OVPN-Configs-scraper)
-
-## ⚙️ About the Project
-
-One Vpn Server collects public OpenVPN configuration files, extracts server metadata, enriches IP information, and performs network and tunnel checks before publishing the data.
-
-## 📝 Notes
-
-- Country and protocol totals are calculated from the latest published server metadata.
-- Server availability can change at any time.
-- A listed configuration does not guarantee that its server is currently reachable.
-- Use public VPN configurations responsibly and review the source and privacy implications before connecting.
-
 ---
 
 <div align="center">
