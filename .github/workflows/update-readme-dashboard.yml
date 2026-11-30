@@ -1,0 +1,147 @@
+name: Update README Dashboard
+
+on:
+  push:
+    branches:
+      - data
+    paths:
+      - servers_meta.json
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: readme-dashboard-update
+  cancel-in-progress: false
+
+jobs:
+  update-dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Get latest server metadata
+        run: |
+          git fetch origin data --depth=1
+          git show origin/data:servers_meta.json > /tmp/servers_meta.json
+
+      - name: Regenerate dashboard from live metadata
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          from collections import Counter
+
+          with open("/tmp/servers_meta.json", encoding="utf-8") as f:
+              metadata = json.load(f)
+
+          servers = metadata.get("servers", [])
+          total = len(servers)
+          countries = Counter((s.get("country") or "Unknown") for s in servers)
+          protocols = Counter((s.get("protocol") or "unknown").lower() for s in servers)
+          udp = protocols.get("udp", 0)
+          tcp = protocols.get("tcp", 0)
+
+          flags = {}
+          for server in servers:
+              country = server.get("country") or "Unknown"
+              flag = server.get("flag_emoji")
+              if flag:
+                  flags.setdefault(country, flag)
+
+          def share(value):
+              return f"{(value / total * 100):.1f}%" if total else "0.0%"
+
+          lines = [
+              "## 📊 Server Dashboard",
+              "",
+              '<div align="center">',
+              "",
+              "<table>",
+              "  <tr>",
+              '    <td align="center" width="25%">',
+              "      <sub><b>TOTAL SERVERS</b></sub><br/>",
+              f"      <h1>{total}</h1>",
+              "      <sub>Available configurations</sub>",
+              "    </td>",
+              '    <td align="center" width="25%">',
+              "      <sub><b>TOTAL COUNTRIES</b></sub><br/>",
+              f"      <h1>{len(countries)}</h1>",
+              "      <sub>Server locations</sub>",
+              "    </td>",
+              '    <td align="center" width="25%">',
+              "      <sub><b>UDP SERVERS</b></sub><br/>",
+              f"      <h1>{udp}</h1>",
+              f"      <sub>{share(udp)} of total</sub>",
+              "    </td>",
+              '    <td align="center" width="25%">',
+              "      <sub><b>TCP SERVERS</b></sub><br/>",
+              f"      <h1>{tcp}</h1>",
+              f"      <sub>{share(tcp)} of total</sub>",
+              "    </td>",
+              "  </tr>",
+              "</table>",
+              "",
+              "</div>",
+              "",
+              "## 🌐 Server Distribution by Country",
+              "",
+              "The table below shows how the current server collection is distributed across countries. The bar represents each country's share relative to the country with the most servers.",
+              "",
+              "| # | Country | Servers | Distribution |",
+              "|:--:|:--|--:|:--|",
+          ]
+
+          max_count = max(countries.values(), default=1)
+          for index, (country, count) in enumerate(
+              sorted(countries.items(), key=lambda item: (-item[1], item[0])), 1
+          ):
+              filled = max(1, round(count / max_count * 16))
+              bar = "▰" * filled + "▱" * (16 - filled)
+              flag = flags.get(country, "🌐")
+              lines.append(f"| {index} | {flag} {country} | **{count}** | `{bar}` |")
+
+          lines.extend([
+              "",
+              "## 🔀 Protocol Overview",
+              "",
+              "| Protocol | Servers | Share |",
+              "|:--|--:|--:|",
+              f"| 🟣 **TCP** | {tcp} | {share(tcp)} |",
+              f"| 🔵 **UDP** | {udp} | {share(udp)} |",
+              f"| **Total** | **{total}** | **100%** |",
+              "",
+              "<sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>",
+          ])
+
+          dashboard = "\n".join(lines)
+          readme_path = "README.md"
+          with open(readme_path, encoding="utf-8") as f:
+              readme = f.read()
+
+          pattern = r"<!-- AUTO-DASHBOARD:START -->.*?<!-- AUTO-DASHBOARD:END -->"
+          replacement = "<!-- AUTO-DASHBOARD:START -->\n\n" + dashboard + "\n\n<!-- AUTO-DASHBOARD:END -->"
+          updated, count = re.subn(pattern, lambda _: replacement, readme, count=1, flags=re.S)
+          if count != 1:
+              raise SystemExit("Dashboard markers not found in README.md")
+
+          with open(readme_path, "w", encoding="utf-8") as f:
+              f.write(updated)
+          PY
+
+      - name: Commit and push README changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "Dashboard is already up to date."
+            exit 0
+          fi
+          git commit -m "chore: sync README dashboard with latest server data"
+          git push origin HEAD:main
