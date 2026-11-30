@@ -89,4 +89,85 @@ class ProviderPublishingTests(unittest.TestCase):
         patched=fetch_servers.patch_ovpn_config(profile,False)
         for tag in ("<ca>","<cert>","<key>","persist-tun"): self.assertIn(tag,patched)
 
+
+class GeoEnrichmentTests(unittest.TestCase):
+    def server(self, ip):
+        return {"ip": ip, "country": "Unknown", "country_code": "XX", "isp": "Unknown",
+                "city": None, "proxy": None, "geo_ok": False}
+
+    def row(self, ip, **extra):
+        base = {"status": "success", "query": ip, "country": "Japan", "countryCode": "JP",
+                "continent": "Asia", "continentCode": "AS", "region": "13", "regionName": "Tokyo",
+                "city": "Chiyoda", "lat": 35.68, "lon": 139.76, "timezone": "Asia/Tokyo",
+                "offset": 32400, "isp": "Test ISP", "org": "Test Org", "as": "AS64500 Test",
+                "asname": "TEST-AS", "mobile": False, "proxy": True, "hosting": True}
+        base.update(extra)
+        return base
+
+    def ok_response(self, rows, headers=None):
+        res = mock.Mock(status_code=200, headers=headers or {"X-Rl": "10", "X-Ttl": "30"})
+        res.json.return_value = rows
+        return res
+
+    def test_all_fields_applied(self):
+        s = self.server("203.0.113.5")
+        with mock.patch.object(fetch_servers.requests, "post",
+                               return_value=self.ok_response([self.row("203.0.113.5")])), \
+             mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([s])
+        self.assertEqual((s["city"], s["region_name"], s["timezone"]), ("Chiyoda", "Tokyo", "Asia/Tokyo"))
+        self.assertIs(s["proxy"], True)
+        self.assertIs(s["hosting"], True)
+        self.assertIs(s["mobile"], False)
+        self.assertEqual(s["asn"], "AS64500 Test")
+        self.assertTrue(s["geo_ok"])
+
+    def test_rows_matched_by_query_not_position(self):
+        a, b = self.server("203.0.113.1"), self.server("203.0.113.2")
+        rows = [self.row("203.0.113.2", city="B"), self.row("203.0.113.1", city="A")]
+        with mock.patch.object(fetch_servers.requests, "post", return_value=self.ok_response(rows)), \
+             mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([a, b])
+        self.assertEqual((a["city"], b["city"]), ("A", "B"))
+
+    def test_failed_row_stays_unknown_not_faked(self):
+        s = self.server("10.0.0.1")
+        rows = [{"status": "fail", "message": "private range", "query": "10.0.0.1"}]
+        with mock.patch.object(fetch_servers.requests, "post", return_value=self.ok_response(rows)), \
+             mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([s])
+        self.assertIsNone(s["city"])
+        self.assertFalse(s["geo_ok"])
+
+    def test_429_retries_then_succeeds(self):
+        limited = mock.Mock(status_code=429, headers={"X-Ttl": "3"})
+        s = self.server("203.0.113.5")
+        with mock.patch.object(fetch_servers.requests, "post",
+                               side_effect=[limited, self.ok_response([self.row("203.0.113.5")])]) as post, \
+             mock.patch.object(fetch_servers.time, "sleep") as sleep:
+            fetch_servers.enrich_with_geoip([s])
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_any_call(4)
+        self.assertTrue(s["geo_ok"])
+
+    def test_batches_are_spaced_under_rate_limit(self):
+        servers = [self.server(f"203.0.113.{i}") for i in range(1, 4)]
+        rows = lambda batch: [self.row(x["ip"]) for x in batch]
+        with mock.patch.object(fetch_servers, "GEO_BATCH_SIZE", 1), \
+             mock.patch.object(fetch_servers.requests, "post",
+                               side_effect=[self.ok_response([self.row(x["ip"])]) for x in servers]), \
+             mock.patch.object(fetch_servers.time, "sleep") as sleep:
+            fetch_servers.enrich_with_geoip(servers)
+        self.assertGreaterEqual(sleep.call_count, 2)
+        self.assertTrue(all(x["geo_ok"] for x in servers))
+
+    def test_process_server_has_null_geo_defaults(self):
+        item = {"ip": "203.0.113.5", "port": 1194, "protocol": "udp", "country": "X",
+                "country_code": "US", "source": "vpngate", "ovpn_text": "client\n"}
+        with mock.patch.object(fetch_servers, "check_server_health", return_value=(True, 20)):
+            rec = fetch_servers.process_server(item)
+        for key in ("city", "region_name", "timezone", "mobile", "proxy", "hosting"):
+            self.assertIsNone(rec[key])
+        self.assertFalse(rec["geo_ok"])
+
 if __name__=="__main__": unittest.main()

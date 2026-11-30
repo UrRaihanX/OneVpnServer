@@ -222,37 +222,113 @@ def check_server_health(ip: str, port: int, proto: str, has_tls_key: bool = Fals
     return check_udp_health(ip, port, has_tls_key=has_tls_key)
 
 
-def enrich_with_geoip(servers: list):
-    """সক্রিয় সার্ভারগুলোর IP থেকে ব্যাচ GeoIP লুকআপ করে দেশ, ফ্ল্যাগ ও ISP আপডেট করে।"""
-    batch_size = 100
-    for i in range(0, len(servers), batch_size):
-        batch = servers[i:i + batch_size]
-        payload = [{"query": s["ip"], "fields": "status,country,countryCode,continent,continentCode,isp"} for s in batch]
+GEO_URL = "http://ip-api.com/batch"  # free tier is HTTP only; HTTPS needs the paid plan
+GEO_FIELDS = (
+    "status,message,query,continent,continentCode,country,countryCode,"
+    "region,regionName,city,lat,lon,timezone,offset,isp,org,as,asname,"
+    "mobile,proxy,hosting"
+)
+GEO_BATCH_SIZE = 100
+GEO_MAX_RETRIES = int(os.environ.get("GEO_MAX_RETRIES", "4"))
+# Free batch limit is 15 requests/minute per IP, so never go faster than one per 4s.
+GEO_MIN_INTERVAL = float(os.environ.get("GEO_MIN_INTERVAL", "4.2"))
+
+
+def _header_int(headers, name, default):
+    try:
+        return int(headers.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def post_geo_batch(payload: list):
+    """POST one batch to ip-api. Retries on 429/network errors. Returns (rows, headers) or (None, {})."""
+    for attempt in range(GEO_MAX_RETRIES):
         try:
-            res = requests.post("http://ip-api.com/batch", json=payload, timeout=15)
-            if res.status_code == 429:
-                wait_sec = int(res.headers.get("X-Ttl", "5")) + 1
-                print(f"GeoIP rate limited; waiting {wait_sec}s before retry...")
-                time.sleep(min(wait_sec, 65))
-                res = requests.post("http://ip-api.com/batch", json=payload, timeout=15)
+            res = requests.post(GEO_URL, params={"fields": GEO_FIELDS}, json=payload, timeout=20)
+        except requests.RequestException as exc:
+            print(f"GeoIP request error (attempt {attempt + 1}): {exc}")
+            time.sleep(2 * (attempt + 1))
+            continue
+        if res.status_code == 429:
+            wait_sec = min(_header_int(res.headers, "X-Ttl", 5) + 1, 65)
+            print(f"GeoIP rate limited; waiting {wait_sec}s (attempt {attempt + 1})")
+            time.sleep(wait_sec)
+            continue
+        if res.status_code != 200:
+            print(f"GeoIP HTTP {res.status_code} (attempt {attempt + 1})")
+            time.sleep(2 * (attempt + 1))
+            continue
+        try:
+            rows = res.json()
+        except ValueError:
+            print("GeoIP returned invalid JSON")
+            continue
+        if isinstance(rows, list):
+            return rows, res.headers
+    return None, {}
 
-            if res.status_code == 200:
-                geo_results = res.json()
-                for server, geo in zip(batch, geo_results):
-                    if geo.get("status") == "success":
-                        cc = normalize_country_code(geo.get("countryCode", server["country_code"]))
-                        server["country"] = geo.get("country") or server["country"]
-                        server["country_code"] = cc
-                        server["isp"] = geo.get("isp") or "Unknown"
-                        server["continent"] = geo.get("continent") or server.get("continent", "Unknown")
-                        server["continent_code"] = geo.get("continentCode") or server.get("continent_code", "XX")
-                        server["flag_emoji"] = country_code_to_emoji(cc)
-                        server["flag_url"] = country_code_to_flag_url(cc)
-        except Exception as e:
-            print(f"GeoIP Batch Error: {e}")
 
-        if i + batch_size < len(servers):
-            time.sleep(1.5)
+def apply_geo(server: dict, geo: dict) -> None:
+    """Copy a successful ip-api row onto a server record. Missing values stay None, never faked."""
+    cc = normalize_country_code(geo.get("countryCode", ""))
+    server["country"] = geo.get("country") or server.get("country") or "Unknown"
+    server["country_code"] = cc
+    server["continent"] = geo.get("continent") or server.get("continent", "Unknown")
+    server["continent_code"] = geo.get("continentCode") or server.get("continent_code", "XX")
+    server["flag_emoji"] = country_code_to_emoji(cc)
+    server["flag_url"] = country_code_to_flag_url(cc)
+    server["region"] = geo.get("region") or None
+    server["region_name"] = geo.get("regionName") or None
+    server["city"] = geo.get("city") or None
+    server["latitude"] = geo.get("lat")
+    server["longitude"] = geo.get("lon")
+    server["timezone"] = geo.get("timezone") or None
+    server["utc_offset_seconds"] = geo.get("offset")
+    server["isp"] = geo.get("isp") or "Unknown"
+    server["org"] = geo.get("org") or None
+    server["asn"] = geo.get("as") or None
+    server["as_name"] = geo.get("asname") or None
+    server["mobile"] = geo.get("mobile") if isinstance(geo.get("mobile"), bool) else None
+    server["proxy"] = geo.get("proxy") if isinstance(geo.get("proxy"), bool) else None
+    server["hosting"] = geo.get("hosting") if isinstance(geo.get("hosting"), bool) else None
+    server["geo_ok"] = True
+    server["geo_source"] = "ip-api.com"
+
+
+def enrich_with_geoip(servers: list):
+    """Batch GeoIP lookup: country, region, city, timezone, ISP/org/ASN, mobile, proxy(VPN/Tor), hosting."""
+    last_request = 0.0
+    failed = 0
+    for i in range(0, len(servers), GEO_BATCH_SIZE):
+        batch = servers[i:i + GEO_BATCH_SIZE]
+        payload = [{"query": s["ip"], "fields": GEO_FIELDS} for s in batch]
+
+        gap = GEO_MIN_INTERVAL - (time.monotonic() - last_request)
+        if last_request and gap > 0:
+            time.sleep(gap)
+        rows, headers = post_geo_batch(payload)
+        last_request = time.monotonic()
+
+        if rows is None:
+            failed += len(batch)
+            print(f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; {len(batch)} servers keep empty geo fields.")
+            continue
+
+        by_query = {row.get("query"): row for row in rows if isinstance(row, dict)}
+        for server in batch:
+            geo = by_query.get(server["ip"])
+            if geo and geo.get("status") == "success":
+                apply_geo(server, geo)
+            else:
+                failed += 1
+                reason = (geo or {}).get("message", "no row returned")
+                print(f"GeoIP miss for {server['ip']}: {reason}")
+
+        if _header_int(headers, "X-Rl", 1) <= 0:
+            time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
+
+    print(f"GeoIP done: {len(servers) - failed}/{len(servers)} resolved.")
 
 
 def patch_ovpn_config(ovpn_text: str, requires_auth: bool) -> str:
@@ -949,6 +1025,21 @@ def process_server(item):
         "flag_emoji": country_code_to_emoji(cc),
         "flag_url": country_code_to_flag_url(cc),
         "isp": "Unknown",
+        "region": None,
+        "region_name": None,
+        "city": None,
+        "latitude": None,
+        "longitude": None,
+        "timezone": None,
+        "utc_offset_seconds": None,
+        "org": None,
+        "asn": None,
+        "as_name": None,
+        "mobile": None,
+        "proxy": None,
+        "hosting": None,
+        "geo_ok": False,
+        "geo_source": None,
         "ping_ms": ping_ms,
         "speed_mbps": float(item.get("speed_mbps", 0.0) or 0.0),
         "source": item["source"],
