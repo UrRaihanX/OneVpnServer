@@ -20,6 +20,8 @@ A simple, community-driven collection of OpenVPN server configurations from mult
 
 ---
 
+<!-- AUTO-DASHBOARD:START -->
+
 ## 📊 Server Dashboard
 
 <div align="center">
@@ -77,6 +79,8 @@ The table below shows how the current server collection is distributed across co
 | **Total** | **139** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
+
+<!-- AUTO-DASHBOARD:END -->
 
 ---
 
