@@ -35,6 +35,25 @@ HEADERS = {
     )
 }
 
+# Filtering resolvers written into every published profile. AdGuard DNS default
+# blocks ads, trackers, malware and phishing domains and caches answers.
+# Override with FILTERING_DNS_SERVERS="ip1,ip2" (IPv4 only).
+def _parse_dns_servers(raw: str):
+    servers = []
+    for item in raw.split(","):
+        item = item.strip()
+        try:
+            if isinstance(ipaddress.ip_address(item), ipaddress.IPv4Address):
+                servers.append(item)
+        except ValueError:
+            continue
+    return servers
+
+
+FILTERING_DNS_SERVERS = _parse_dns_servers(
+    os.environ.get("FILTERING_DNS_SERVERS", "94.140.14.14,94.140.15.15")
+) or ["94.140.14.14", "94.140.15.15"]
+
 INVALID_COUNTRY_CODES = {"", "XX", "UN", "ZZ", "UNKNOWN"}
 IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
 REMOTE_RE = re.compile(
@@ -363,6 +382,9 @@ def patch_ovpn_config(ovpn_text: str, requires_auth: bool) -> str:
             continue
         if directive in removed:
             continue
+        if directive == "dhcp-option" and len(parts) > 1 and parts[1].split(None, 1)[0].upper() in {"DNS", "DNS6"}:
+            # Drop provider DNS so lookups cannot bypass the filtering resolvers.
+            continue
         if directive in {"data-ciphers", "data-ciphers-fallback"}:
             if directive not in seen:
                 # Use the requested compatibility set consistently across providers.
@@ -382,8 +404,10 @@ def patch_ovpn_config(ovpn_text: str, requires_auth: bool) -> str:
         ('data-ciphers-fallback', f"data-ciphers-fallback {fallback_cipher}"),
         ('pull-filter-route-ipv6', 'pull-filter ignore "route-ipv6"'),
         ('pull-filter-ifconfig-ipv6', 'pull-filter ignore "ifconfig-ipv6"'),
-        ('dhcp-option-dns-1.1.1.1', "dhcp-option DNS 1.1.1.1"),
-        ('dhcp-option-dns-8.8.8.8', "dhcp-option DNS 8.8.8.8"),
+        ('pull-filter-dhcp-dns', 'pull-filter ignore "dhcp-option DNS"'),
+    ] + [
+        (f"dhcp-option-dns-{ip}", f"dhcp-option DNS {ip}") for ip in FILTERING_DNS_SERVERS
+    ] + [
         ('persist-key', "persist-key"),
         ('persist-tun', "persist-tun"),
     ]
@@ -394,10 +418,10 @@ def patch_ovpn_config(ovpn_text: str, requires_auth: bool) -> str:
             existing.add('pull-filter-route-ipv6')
         elif value.startswith("pull-filter ignore") and "ifconfig-ipv6" in value:
             existing.add('pull-filter-ifconfig-ipv6')
-        elif value == "dhcp-option dns 1.1.1.1":
-            existing.add('dhcp-option-dns-1.1.1.1')
-        elif value == "dhcp-option dns 8.8.8.8":
-            existing.add('dhcp-option-dns-8.8.8.8')
+        elif value == 'pull-filter ignore "dhcp-option dns"':
+            existing.add('pull-filter-dhcp-dns')
+        elif value.startswith("dhcp-option dns "):
+            existing.add("dhcp-option-dns-" + value.split()[-1])
         elif value in {"persist-key", "persist-tun"}:
             existing.add(value)
     for key, line in required:

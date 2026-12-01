@@ -85,6 +85,16 @@ The table below shows how the current server collection is distributed across co
 
 ---
 
+## 🛡️ DNS Protection
+
+Every published `.ovpn` profile uses AdGuard DNS (`94.140.14.14`, `94.140.15.15`), which blocks ad, tracker, malware and phishing domains and caches answers. Provider DNS options are stripped, and `pull-filter ignore "dhcp-option DNS"` stops a server from pushing its own resolver.
+
+- Change resolvers: set `FILTERING_DNS_SERVERS="ip1,ip2"` (IPv4) in the workflow.
+- Verify: connect, then open an AdGuard test page or run `nslookup doubleclick.net`. A blocked domain returns `0.0.0.0` or no answer.
+- Limit: filtering is done by the resolver, not by this repo. A client that ignores `dhcp-option` or a custom DNS app setting can bypass it.
+
+---
+
 <div align="center">
   <sub>Made for the open-source community · <a href="https://github.com/UrRaihanX/OneVpnServer">One Vpn Server</a></sub>
 </div>

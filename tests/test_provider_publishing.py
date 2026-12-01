@@ -89,6 +89,32 @@ class ProviderPublishingTests(unittest.TestCase):
         patched=fetch_servers.patch_ovpn_config(profile,False)
         for tag in ("<ca>","<cert>","<key>","persist-tun"): self.assertIn(tag,patched)
 
+    def dns_lines(self, text):
+        return [l.strip() for l in text.splitlines() if l.strip().lower().startswith("dhcp-option dns")]
+
+    def test_profile_uses_only_filtering_dns(self):
+        profile="client\ndev tun\ndhcp-option DNS 8.8.8.8\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS6 2001:db8::1\nremote 198.51.100.10 1194\n"
+        patched=fetch_servers.patch_ovpn_config(profile,False)
+        self.assertEqual(self.dns_lines(patched),
+                         [f"dhcp-option DNS {ip}" for ip in fetch_servers.FILTERING_DNS_SERVERS])
+        self.assertNotIn("8.8.8.8",patched)
+        self.assertNotIn("1.1.1.1",patched)
+        self.assertNotIn("2001:db8",patched)
+
+    def test_profile_blocks_server_pushed_dns(self):
+        patched=fetch_servers.patch_ovpn_config("client\ndev tun\n",False)
+        self.assertIn('pull-filter ignore "dhcp-option DNS"',patched)
+
+    def test_patch_is_idempotent_for_dns(self):
+        once=fetch_servers.patch_ovpn_config("client\ndev tun\n",False)
+        twice=fetch_servers.patch_ovpn_config(once,False)
+        self.assertEqual(self.dns_lines(once),self.dns_lines(twice))
+        self.assertEqual(twice.count('pull-filter ignore "dhcp-option DNS"'),1)
+
+    def test_dns_env_override_ignores_invalid_values(self):
+        self.assertEqual(fetch_servers._parse_dns_servers("9.9.9.9, bad, 2001:db8::1,149.112.112.112"),
+                         ["9.9.9.9","149.112.112.112"])
+
 
 class GeoEnrichmentTests(unittest.TestCase):
     def server(self, ip):
