@@ -35,8 +35,8 @@ HEADERS = {
     )
 }
 
-# Filtering resolvers written into every published profile. Cloudflare 1.1.1.2 (malware + phishing blocking, cached)
-# blocks ads, trackers, malware and phishing domains and caches answers.
+# Resolvers written into every published profile. Default is Cloudflare
+# 1.1.1.2 / 1.0.0.2, which blocks malware and phishing domains (not ads or trackers).
 # Override with FILTERING_DNS_SERVERS="ip1,ip2" (IPv4 only).
 def _parse_dns_servers(raw: str):
     servers = []
