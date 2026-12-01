@@ -35,7 +35,7 @@ HEADERS = {
     )
 }
 
-# Filtering resolvers written into every published profile. AdGuard DNS default
+# Filtering resolvers written into every published profile. Cloudflare 1.1.1.2 (malware + phishing blocking, cached)
 # blocks ads, trackers, malware and phishing domains and caches answers.
 # Override with FILTERING_DNS_SERVERS="ip1,ip2" (IPv4 only).
 def _parse_dns_servers(raw: str):
@@ -51,8 +51,8 @@ def _parse_dns_servers(raw: str):
 
 
 FILTERING_DNS_SERVERS = _parse_dns_servers(
-    os.environ.get("FILTERING_DNS_SERVERS", "94.140.14.14,94.140.15.15")
-) or ["94.140.14.14", "94.140.15.15"]
+    os.environ.get("FILTERING_DNS_SERVERS", "1.1.1.2,1.0.0.2")
+) or ["1.1.1.2", "1.0.0.2"]
 
 INVALID_COUNTRY_CODES = {"", "XX", "UN", "ZZ", "UNKNOWN"}
 IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
