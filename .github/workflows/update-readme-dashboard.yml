@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -37,20 +37,24 @@ jobs:
           import re
           from collections import Counter
 
+          def clean_cell(val, fallback="Unknown"):
+              text = re.sub(r"[\x00-\x1f\x7f|`<>\\\[\]]+", "", str(val or "")).strip()
+              return text[:60] or fallback
+
           with open("/tmp/servers_meta.json", encoding="utf-8") as f:
               metadata = json.load(f)
 
           servers = metadata.get("servers", [])
           total = len(servers)
-          countries = Counter((s.get("country") or "Unknown") for s in servers)
+          countries = Counter(clean_cell(s.get("country")) for s in servers)
           protocols = Counter((s.get("protocol") or "unknown").lower() for s in servers)
           udp = protocols.get("udp", 0)
           tcp = protocols.get("tcp", 0)
 
           flags = {}
           for server in servers:
-              country = server.get("country") or "Unknown"
-              flag = server.get("flag_emoji")
+              country = clean_cell(server.get("country"))
+              flag = clean_cell(server.get("flag_emoji"), fallback="")
               if flag:
                   flags.setdefault(country, flag)
 
