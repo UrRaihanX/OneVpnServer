@@ -332,5 +332,16 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(sent[0][0], 0x38)
         self.assertEqual(sent[0][9:14], b"\x00\x00\x00\x00\x00")
 
+    def test_write_output_bundle_emits_matching_config_sha256(self):
+        import hashlib
+        rec = ProviderPublishingTests().record("vpngate", ip="93.184.216.34")
+        with tempfile.TemporaryDirectory() as temp:
+            out = os.path.join(temp, "dist")
+            fetch_servers.write_output_bundle([rec], out)
+            with open(os.path.join(out, "servers_meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            expected = hashlib.sha256(rec["_ovpn_text"].encode("utf-8")).hexdigest()
+            self.assertEqual(meta["servers"][0]["config_sha256"], expected)
+
 
 if __name__=="__main__": unittest.main()

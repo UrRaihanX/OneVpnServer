@@ -1462,6 +1462,7 @@ def write_output_bundle(healthy_servers: list, output_dir: str) -> None:
             if key not in {"_ovpn_text", "_publishable", "_has_tls_key"}
         }
         ovpn_text = original["_ovpn_text"]
+        server["config_sha256"] = hashlib.sha256(ovpn_text.encode("utf-8")).hexdigest()
         ovpn_file = os.path.join(staging_dir, server["config_path"])
         os.makedirs(os.path.dirname(ovpn_file), exist_ok=True)
         with open(ovpn_file, "w", encoding="utf-8") as f:
