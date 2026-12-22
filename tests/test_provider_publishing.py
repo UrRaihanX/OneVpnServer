@@ -239,5 +239,38 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIsNone(safe)
         self.assertIn("public IPv4", err)
 
+    def test_patch_ovpn_config_allowlist_strips_dangerous_directives(self):
+        raw = "\n".join([
+            "client",
+            "dev tun",
+            "proto tcp",
+            "remote 93.184.216.34 443",
+            "log /tmp/overwrite",
+            "writepid /tmp/pid",
+            "management-client",
+            "daemon",
+            "http-proxy 1.2.3.4 8080",
+            "--script-security 2",
+            "tls-version-min 1.0",
+            "cipher BF-CBC",
+            "auth none",
+            "<connection>",
+            "http-proxy evil.example 8080",
+            "</connection>",
+            "<ca>",
+            "-----BEGIN CERTIFICATE-----",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A",
+            "-----END CERTIFICATE-----",
+            "</ca>",
+        ])
+        patched = fetch_servers.patch_ovpn_config(raw, False)
+        for bad in (
+            "log ", "writepid", "management", "daemon", "http-proxy",
+            "script-security", "tls-version-min 1.0", "BF-CBC", "auth none", "<connection>", "evil.example",
+        ):
+            self.assertNotIn(bad, patched)
+        self.assertIn("remote 93.184.216.34 443", patched)
+        self.assertIn("<ca>", patched)
+
 
 if __name__=="__main__": unittest.main()

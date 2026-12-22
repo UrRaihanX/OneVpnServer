@@ -351,43 +351,36 @@ def enrich_with_geoip(servers: list):
 
 
 def patch_ovpn_config(ovpn_text: str, requires_auth: bool) -> str:
-    """Normalize third-party profiles for modern OpenVPN and Android openvpn_flutter."""
+    """Normalize third-party profiles with a strict directive allowlist."""
     # data-ciphers-fallback accepts exactly one cipher (unlike data-ciphers).
     # Preserve a supported legacy cipher declared by the original server profile.
-    declared_cipher = re.search(r"(?im)^\s*cipher\s+([A-Za-z0-9-]+)", ovpn_text)
+    declared_cipher = re.search(r"(?im)^\s*(?:--)?cipher\s+([A-Za-z0-9-]+)", ovpn_text)
     fallback_cipher = (
         declared_cipher.group(1).upper()
         if declared_cipher and declared_cipher.group(1).upper() in {"AES-256-CBC", "AES-128-CBC"}
         else "AES-256-CBC"
     )
+    sanitized, reason = _sanitize_ovpn_allowlist(
+        ovpn_text,
+        allow_auth_user_pass=False,
+        allow_redirect_gateway=True,
+        allow_pull_filter=True,
+        enforce_tls_12=True,
+        reject_non_public_ip=False,
+    )
+    if sanitized is None:
+        raise ValueError(reason or "Unsupported OpenVPN profile")
+
     output = []
-    skip_inline_auth = False
     seen = set()
-    removed = {"script-security", "up", "down", "block-outside-dns", "register-dns"}
-    for raw_line in ovpn_text.splitlines():
+    for raw_line in sanitized.splitlines():
         stripped = raw_line.strip()
-        if skip_inline_auth:
-            if stripped.lower() == "</auth-user-pass>":
-                skip_inline_auth = False
-            continue
-        if not stripped or stripped.startswith(("#", ";")):
-            output.append(raw_line)
-            continue
-        if stripped.lower() == "<auth-user-pass>":
-            skip_inline_auth = True
+        if not stripped:
             continue
         parts = stripped.split(None, 1)
         directive = parts[0].lower()
-        if directive == "auth-user-pass":
-            continue
-        if directive in removed:
-            continue
-        if directive == "dhcp-option" and len(parts) > 1 and parts[1].split(None, 1)[0].upper() in {"DNS", "DNS6"}:
-            # Drop provider DNS so lookups cannot bypass the filtering resolvers.
-            continue
         if directive in {"data-ciphers", "data-ciphers-fallback"}:
             if directive not in seen:
-                # Use the requested compatibility set consistently across providers.
                 value = (
                     "AES-256-GCM:AES-128-GCM:AES-256-CBC:AES-128-CBC:CHACHA20-POLY1305"
                     if directive == "data-ciphers"
@@ -400,32 +393,32 @@ def patch_ovpn_config(ovpn_text: str, requires_auth: bool) -> str:
         seen.add(directive)
 
     required = [
-        ('data-ciphers', "data-ciphers AES-256-GCM:AES-128-GCM:AES-256-CBC:AES-128-CBC:CHACHA20-POLY1305"),
-        ('data-ciphers-fallback', f"data-ciphers-fallback {fallback_cipher}"),
-        ('pull-filter-route-ipv6', 'pull-filter ignore "route-ipv6"'),
-        ('pull-filter-ifconfig-ipv6', 'pull-filter ignore "ifconfig-ipv6"'),
-        ('pull-filter-dhcp-dns', 'pull-filter ignore "dhcp-option DNS"'),
+        ("data-ciphers", "data-ciphers AES-256-GCM:AES-128-GCM:AES-256-CBC:AES-128-CBC:CHACHA20-POLY1305"),
+        ("data-ciphers-fallback", f"data-ciphers-fallback {fallback_cipher}"),
+        ("pull-filter-route-ipv6", 'pull-filter ignore "route-ipv6"'),
+        ("pull-filter-ifconfig-ipv6", 'pull-filter ignore "ifconfig-ipv6"'),
+        ("pull-filter-dhcp-dns", 'pull-filter ignore "dhcp-option DNS"'),
     ] + [
         (f"dhcp-option-dns-{ip}", f"dhcp-option DNS {ip}") for ip in FILTERING_DNS_SERVERS
     ] + [
-        ('persist-key', "persist-key"),
-        ('persist-tun', "persist-tun"),
+        ("persist-key", "persist-key"),
+        ("persist-tun", "persist-tun"),
     ]
     existing = set()
     for line in output:
         value = line.strip().lower()
         if value.startswith("pull-filter ignore") and "route-ipv6" in value:
-            existing.add('pull-filter-route-ipv6')
+            existing.add("pull-filter-route-ipv6")
         elif value.startswith("pull-filter ignore") and "ifconfig-ipv6" in value:
-            existing.add('pull-filter-ifconfig-ipv6')
+            existing.add("pull-filter-ifconfig-ipv6")
         elif value == 'pull-filter ignore "dhcp-option dns"':
-            existing.add('pull-filter-dhcp-dns')
+            existing.add("pull-filter-dhcp-dns")
         elif value.startswith("dhcp-option dns "):
             existing.add("dhcp-option-dns-" + value.split()[-1])
         elif value in {"persist-key", "persist-tun"}:
             existing.add(value)
     for key, line in required:
-        if key not in existing and not (key in seen):
+        if key not in existing and key not in seen:
             output.append(line)
     if requires_auth:
         output.append("auth-user-pass")
@@ -825,6 +818,7 @@ def _sanitize_ovpn_allowlist(
     pinned_port: int = None,
     pinned_proto: str = None,
     enforce_tls_12: bool = False,
+    reject_non_public_ip: bool = True,
 ):
     """Strict allowlist sanitizer shared by E2E testing and published profile patching."""
     output = []
@@ -896,7 +890,7 @@ def _sanitize_ovpn_allowlist(
 
         if directive == "remote":
             if pinned_ip and pinned_port:
-                if not is_public_ipv4(pinned_ip):
+                if reject_non_public_ip and not is_public_ipv4(pinned_ip):
                     return None, "remote endpoint is not a public IPv4 address"
                 if not remote_emitted:
                     if pinned_proto in {"tcp", "udp"}:
@@ -909,7 +903,7 @@ def _sanitize_ovpn_allowlist(
                 port_num = int(args[1])
                 host_val = args[0]
                 if 1 <= port_num <= 65535 and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host_val):
-                    if is_valid_ipv4(host_val) and not is_public_ipv4(host_val):
+                    if reject_non_public_ip and is_valid_ipv4(host_val) and not is_public_ipv4(host_val):
                         return None, "remote endpoint is not a public IPv4 address"
                     proto_suffix = (
                         f" {args[2].lower()}"
@@ -1445,17 +1439,23 @@ def main():
     for source_name, fetcher in source_fetchers:
         try:
             fetched = fetcher()
+            accepted = []
             for candidate in fetched:
+                raw_text = candidate.get("ovpn_text", "")
                 candidate["requires_auth"] = bool(candidate.get("requires_auth", re.search(
-                    r"(?im)^\s*auth-user-pass(?:\s|$)", candidate.get("ovpn_text", "")
+                    r"(?im)^\s*(?:--)?auth-user-pass(?:\s|$)", raw_text
                 )))
                 candidate.setdefault("username", "")
                 candidate.setdefault("password", "")
-                candidate["ovpn_text"] = patch_ovpn_config(
-                    candidate["ovpn_text"], candidate["requires_auth"]
-                )
-            raw_candidates.extend(fetched)
-            print(f"{source_name}: source completed with {len(fetched)} profiles")
+                try:
+                    candidate["ovpn_text"] = patch_ovpn_config(
+                        raw_text, candidate["requires_auth"]
+                    )
+                except ValueError:
+                    continue
+                accepted.append(candidate)
+            raw_candidates.extend(accepted)
+            print(f"{source_name}: source completed with {len(accepted)} profiles")
         except Exception as exc:
             print(f"{source_name} source failed independently: {exc}")
 
