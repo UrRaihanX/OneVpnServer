@@ -333,26 +333,57 @@ def post_geo_batch(payload: list):
     return None, {}
 
 
+def _clean_geo_str(val, max_len: int = 120):
+    if not isinstance(val, str):
+        return None
+    cleaned = re.sub(r"[\x00-\x1f\x7f<>|`]+", " ", val).strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def _clean_geo_float(val, lo: float, hi: float):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not (lo <= f <= hi):
+        return None
+    return f
+
+
+def _clean_geo_offset(val):
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    if not (-50400 <= val <= 50400):
+        return None
+    return val
+
+
 def apply_geo(server: dict, geo: dict) -> None:
-    """Copy a successful ip-api row onto a server record. Missing values stay None, never faked."""
+    """Copy a validated ip-api row onto a server record. Missing/invalid values stay None."""
     cc = normalize_country_code(geo.get("countryCode", ""))
-    server["country"] = geo.get("country") or server.get("country") or "Unknown"
+    continent_code = _clean_geo_str(geo.get("continentCode"), 4)
+    if not continent_code or len(continent_code) != 2 or not continent_code.isalpha():
+        continent_code = server.get("continent_code", "XX")
+    else:
+        continent_code = continent_code.upper()
+    server["country"] = _clean_geo_str(geo.get("country"), 80) or server.get("country") or "Unknown"
     server["country_code"] = cc
-    server["continent"] = geo.get("continent") or server.get("continent", "Unknown")
-    server["continent_code"] = geo.get("continentCode") or server.get("continent_code", "XX")
+    server["continent"] = _clean_geo_str(geo.get("continent"), 40) or server.get("continent", "Unknown")
+    server["continent_code"] = continent_code
     server["flag_emoji"] = country_code_to_emoji(cc)
     server["flag_url"] = country_code_to_flag_url(cc)
-    server["region"] = geo.get("region") or None
-    server["region_name"] = geo.get("regionName") or None
-    server["city"] = geo.get("city") or None
-    server["latitude"] = geo.get("lat")
-    server["longitude"] = geo.get("lon")
-    server["timezone"] = geo.get("timezone") or None
-    server["utc_offset_seconds"] = geo.get("offset")
-    server["isp"] = geo.get("isp") or "Unknown"
-    server["org"] = geo.get("org") or None
-    server["asn"] = geo.get("as") or None
-    server["as_name"] = geo.get("asname") or None
+    server["region"] = _clean_geo_str(geo.get("region"), 32)
+    server["region_name"] = _clean_geo_str(geo.get("regionName"), 80)
+    server["city"] = _clean_geo_str(geo.get("city"), 80)
+    server["latitude"] = _clean_geo_float(geo.get("lat"), -90.0, 90.0)
+    server["longitude"] = _clean_geo_float(geo.get("lon"), -180.0, 180.0)
+    server["timezone"] = _clean_geo_str(geo.get("timezone"), 64)
+    server["utc_offset_seconds"] = _clean_geo_offset(geo.get("offset"))
+    server["isp"] = _clean_geo_str(geo.get("isp"), 120) or "Unknown"
+    server["org"] = _clean_geo_str(geo.get("org"), 120)
+    server["asn"] = _clean_geo_str(geo.get("as"), 120)
+    server["as_name"] = _clean_geo_str(geo.get("asname"), 120)
     server["mobile"] = geo.get("mobile") if isinstance(geo.get("mobile"), bool) else None
     server["proxy"] = geo.get("proxy") if isinstance(geo.get("proxy"), bool) else None
     server["hosting"] = geo.get("hosting") if isinstance(geo.get("hosting"), bool) else None

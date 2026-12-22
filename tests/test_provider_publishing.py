@@ -343,5 +343,24 @@ class SecurityHardeningTests(unittest.TestCase):
             expected = hashlib.sha256(rec["_ovpn_text"].encode("utf-8")).hexdigest()
             self.assertEqual(meta["servers"][0]["config_sha256"], expected)
 
+    def test_apply_geo_sanitizes_untrusted_http_metadata(self):
+        srv = {"country": "Unknown", "country_code": "XX"}
+        fetch_servers.apply_geo(srv, {
+            "country": "Japan\n|<script>",
+            "countryCode": "JP",
+            "continent": "Asia",
+            "continentCode": "AS",
+            "lat": 999.0,
+            "lon": -200.0,
+            "offset": 999999,
+            "city": "Tokyo\x00`bad`",
+        })
+        self.assertNotIn("<", srv["country"])
+        self.assertNotIn("|", srv["country"])
+        self.assertIsNone(srv["latitude"])
+        self.assertIsNone(srv["longitude"])
+        self.assertIsNone(srv["utc_offset_seconds"])
+        self.assertNotIn("`", srv["city"])
+
 
 if __name__=="__main__": unittest.main()
