@@ -11,11 +11,10 @@ import ssl
 import threading
 import subprocess
 import tempfile
-import tarfile
 import ipaddress
 from urllib.parse import quote
 import requests
-from io import BytesIO, StringIO
+from io import StringIO
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -730,145 +729,8 @@ def fetch_riseup():
 MAX_OVPN_BYTES = 256 * 1024
 
 
-def fetch_github_ovpn_repository(repository: str, source_name: str):
-    """Fetch public .ovpn files from a GitHub repository using only requests."""
-    candidates = []
-    api_headers = dict(HEADERS)
-    if os.environ.get("GITHUB_TOKEN"):
-        api_headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
-    raw_headers = dict(HEADERS)
-    try:
-        repo_response = requests.get(
-            f"https://api.github.com/repos/{repository}",
-            headers=api_headers, timeout=(8, 20),
-        )
-        repo_response.raise_for_status()
-        default_branch = repo_response.json().get("default_branch") or "main"
-
-        tree_response = requests.get(
-            f"https://api.github.com/repos/{repository}/git/trees/{default_branch}?recursive=1",
-            headers=api_headers, timeout=(8, 30),
-        )
-        tree_response.raise_for_status()
-        tree = tree_response.json()
-        if tree.get("truncated"):
-            print(f"{source_name}: GitHub tree was truncated; only returned .ovpn files will be used.")
-
-        paths = [
-            entry.get("path", "")
-            for entry in tree.get("tree", [])
-            if entry.get("type") == "blob"
-            and entry.get("path", "").lower().endswith(".ovpn")
-            and (entry.get("size") or 0) <= MAX_OVPN_BYTES
-        ][:100]
-
-        def download_profile(path):
-            try:
-                raw_url = f"https://raw.githubusercontent.com/{repository}/{quote(default_branch, safe='')}/{quote(path, safe='/')}"
-                # Never send GITHUB_TOKEN to raw.githubusercontent.com for public third-party repos.
-                response = requests.get(raw_url, headers=raw_headers, timeout=(8, 20), stream=True)
-                response.raise_for_status()
-                chunks = []
-                total = 0
-                for chunk in response.iter_content(chunk_size=16384):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > MAX_OVPN_BYTES:
-                        return None
-                    chunks.append(chunk)
-                profile = b"".join(chunks).decode("utf-8", errors="ignore")
-                return _candidate_from_scraped_ovpn(profile, source_name)
-            except Exception as exc:
-                print(f"{source_name}: skipped {path}: {exc}")
-            return None
-        with ThreadPoolExecutor(max_workers=min(12, max(1, len(paths)))) as pool:
-            candidates.extend(item for item in pool.map(download_profile, paths) if item)
-    except Exception as exc:
-        print(f"{source_name} API fetch failed ({exc}); trying tokenless archive fallback...")
-        candidates.extend(_fetch_github_tarball_ovpn(repository, source_name, raw_headers))
-    print(f"{source_name}: collected {len(candidates)} public .ovpn profiles")
-    return candidates
-
-
-MAX_TARBALL_BYTES = 16 * 1024 * 1024
-
-
-def _candidate_from_scraped_ovpn(profile, source_name):
-    if not (
-        re.search(r"(?im)^\s*(?:--)?remote\s+\S+\s+\d+", profile)
-        and re.search(r"(?im)^\s*(?:--)?dev\s+tun\d*\b", profile)
-        and "<ca>" in profile.lower()
-        and "-----BEGIN CERTIFICATE-----" in profile
-    ):
-        return None
-    if re.search(r"(?im)^\s*(?:--)?cipher\s+(?:bf-|des-|rc2-|cast5-|none\b)", profile):
-        return None
-    if re.search(r"(?im)^\s*(?:--)?auth\s+none\b", profile):
-        return None
-    if "<auth-user-pass>" in profile.lower():
-        return None
-    return {
-        "ovpn_text": profile,
-        "country": "Unknown",
-        "country_code": "XX",
-        "source": source_name,
-        "username": "",
-        "password": "",
-        "requires_auth": bool(re.search(r"(?im)^\s*(?:--)?auth-user-pass(?:\s|$)", profile)),
-        "publishable": True,
-    }
-
-
-def _fetch_github_tarball_ovpn(repository, source_name, raw_headers):
-    """Fetches a public GitHub repository archive without GITHUB_TOKEN and reads .ovpn files in memory."""
-    url = f"https://github.com/{repository}/archive/HEAD.tar.gz"
-    results = []
-    try:
-        response = requests.get(url, headers=raw_headers, timeout=(10, 30), stream=True)
-        response.raise_for_status()
-        chunks = []
-        total = 0
-        for chunk in response.iter_content(chunk_size=32768):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > MAX_TARBALL_BYTES:
-                raise ValueError(f"Archive exceeds {MAX_TARBALL_BYTES} byte limit")
-            chunks.append(chunk)
-        archive_bytes = b"".join(chunks)
-        with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:gz") as tf:
-            seen = 0
-            for member in tf.getmembers():
-                if not member.isfile():
-                    continue
-                if not member.name.lower().endswith(".ovpn"):
-                    continue
-                if member.size <= 0 or member.size > MAX_OVPN_BYTES:
-                    continue
-                seen += 1
-                if seen > 100:
-                    break
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    continue
-                data = extracted.read(MAX_OVPN_BYTES + 1)
-                if len(data) > MAX_OVPN_BYTES:
-                    continue
-                profile = data.decode("utf-8", errors="ignore")
-                cand = _candidate_from_scraped_ovpn(profile, source_name)
-                if cand:
-                    results.append(cand)
-    except Exception as exc:
-        print(f"{source_name} archive fallback error: {exc}")
-    return results
-
-
-def fetch_fox3000foxy():
-    return fetch_github_ovpn_repository(
-        "fox3000foxy/OVPN-Configs-scraper",
-        "fox3000foxy/OVPN-Configs-scraper",
-    )
+# Third-party scraped GitHub .ovpn repositories were removed (H-05).
+# Only approved first-party sources (VPNGate and RiseupVPN) are collected and published.
 
 def install_openvpn_client():
     """Install OpenVPN on an ephemeral CI runner if it is not already available."""
@@ -1441,8 +1303,7 @@ def run_end_to_end_checks(healthy_servers: list):
             failed_groups.add((source, proto))
             print(f"{source.upper()} E2E GROUP EXCLUDED: {proto.upper()} all {len(attempted)} "
                   f"attempted candidate(s) failed. Reason: {'; '.join(reasons) or 'no candidates'}")
-    expected = {"vpngate":"VPNGate","riseup":"RiseupVPN",
-                "fox3000foxy/ovpn-configs-scraper":"Scraped"}
+    expected = {"vpngate": "VPNGate", "riseup": "RiseupVPN"}
     for source,label in expected.items():
         for proto in ("tcp","udp"):
             if (source,proto) not in grouped:
@@ -1519,11 +1380,11 @@ def process_server(item):
 
 def write_output_bundle(healthy_servers: list, output_dir: str) -> None:
     """লাইটওয়েট servers_meta.json, আলাদা configs/*.ovpn এবং ব্যাকওয়ার্ড-কম্প্যাটিবল servers.json তৈরি করে।"""
-    # Fail closed before touching the existing output. Only three providers are approved.
+    # Fail closed before touching the existing output. Only VPNGate and RiseupVPN are approved.
     healthy_servers = filter_max_ping_servers(healthy_servers)
     for server in healthy_servers:
         source = str(server.get("source", "")).strip().lower()
-        if source not in {"vpngate", "riseup", "fox3000foxy/ovpn-configs-scraper"}:
+        if source not in {"vpngate", "riseup"}:
             raise ValueError(
                 f"Refusing to publish non-approved/private source: {server.get('source', 'unknown')}"
             )
@@ -1588,7 +1449,7 @@ def write_output_bundle(healthy_servers: list, output_dir: str) -> None:
 
 def deduplicate_candidates(raw_candidates):
     """Keep one record per endpoint, preferring first-party approved providers."""
-    source_priority = {"vpngate": 0, "riseup": 1, "fox3000foxy/ovpn-configs-scraper": 2}
+    source_priority = {"vpngate": 0, "riseup": 1}
     unique_map = {}
     for item in raw_candidates:
         ip, port, proto, has_tls_key = extract_server_endpoint(item["ovpn_text"])
@@ -1614,7 +1475,6 @@ def main():
     raw_candidates = []
     source_fetchers = [
         ("VPNGate", fetch_vpngate),
-        ("fox3000foxy/OVPN-Configs-scraper", fetch_fox3000foxy),
         ("RiseupVPN", fetch_riseup),
     ]
     for source_name, fetcher in source_fetchers:
@@ -1659,7 +1519,7 @@ def main():
 
     publishable_servers = filter_max_ping_servers([server for server in healthy_servers if server.get("_publishable", True)])
     source_counts = Counter(str(server.get("source", "")).lower() for server in publishable_servers)
-    print("Per-source publishable servers: " + ", ".join(f"{label}={source_counts.get(slug, 0)}" for label, slug in (("VPNGate", "vpngate"), ("RiseupVPN", "riseup"), ("fox3000foxy/OVPN-Configs-scraper", "fox3000foxy/ovpn-configs-scraper"))))
+    print("Per-source publishable servers: " + ", ".join(f"{label}={source_counts.get(slug, 0)}" for label, slug in (("VPNGate", "vpngate"), ("RiseupVPN", "riseup"))))
 
     if len(publishable_servers) < MIN_SERVERS_THRESHOLD:
         print(

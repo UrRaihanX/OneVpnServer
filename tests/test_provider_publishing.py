@@ -14,22 +14,23 @@ class ProviderPublishingTests(unittest.TestCase):
     def test_provider_ids_do_not_collide(self):
         endpoint=("198.51.100.10",1194,"udp")
         ids={fetch_servers.make_server_id(*endpoint,source=x) for x in
-             ("vpngate","riseup","fox3000foxy/OVPN-Configs-scraper")}
-        self.assertEqual(len(ids),3)
+             ("vpngate","riseup")}
+        self.assertEqual(len(ids),2)
 
-    def test_publish_three_approved_sources(self):
-        records=[self.record("vpngate"),self.record("riseup",ip="198.51.100.11"),
-          self.record("fox3000foxy/OVPN-Configs-scraper",ip="198.51.100.12")]
+    def test_publish_approved_sources(self):
+        records=[self.record("vpngate"),self.record("riseup",ip="198.51.100.11")]
         with tempfile.TemporaryDirectory() as temp:
             out=os.path.join(temp,"dist"); fetch_servers.write_output_bundle(records,out)
             with open(os.path.join(out,"servers_meta.json"),encoding="utf-8") as f: payload=json.load(f)
             self.assertEqual({x["source"].lower() for x in payload["servers"]},
-              {"vpngate","riseup","fox3000foxy/ovpn-configs-scraper"})
-            self.assertEqual(payload["total_servers"],3)
+              {"vpngate","riseup"})
+            self.assertEqual(payload["total_servers"],2)
 
-    def test_calyx_rejected(self):
-        with tempfile.TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError,"non-approved"):
-            fetch_servers.write_output_bundle([self.record("calyx")],os.path.join(temp,"dist"))
+    def test_calyx_and_scraped_sources_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for rejected in ("calyx", "fox3000foxy/OVPN-Configs-scraper"):
+                with self.assertRaisesRegex(ValueError,"non-approved"):
+                    fetch_servers.write_output_bundle([self.record(rejected)],os.path.join(temp,"dist"))
 
     def test_tls_udp_never_uses_bare_send_false_positive(self):
         with mock.patch.object(fetch_servers,"check_tcp_health",return_value=(False,None)) as tcp, \
@@ -80,7 +81,7 @@ class ProviderPublishingTests(unittest.TestCase):
     def test_dedup_prefers_vpngate(self):
         profile="client\nremote 198.51.100.1 1194 udp\n"
         unique=fetch_servers.deduplicate_candidates([
-          {"ovpn_text":profile,"source":"fox3000foxy/OVPN-Configs-scraper"},
+          {"ovpn_text":profile,"source":"riseup"},
           {"ovpn_text":profile,"source":"VPNGate"}])
         self.assertEqual(next(iter(unique.values()))["source"],"VPNGate")
 
@@ -285,40 +286,6 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("remote 93.184.216.34 1194 udp", item["ovpn_text"])
         self.assertNotIn("rebind.example", item["ovpn_text"])
 
-    def test_github_scraper_omits_token_on_raw_and_rejects_unsafe_profiles(self):
-        seen_headers = {}
-        repo_res = mock.Mock(); repo_res.json.return_value = {"default_branch": "main"}; repo_res.raise_for_status.return_value = None
-        tree_res = mock.Mock(); tree_res.json.return_value = {
-            "tree": [
-                {"type": "blob", "path": "no_ca.ovpn", "size": 100},
-                {"type": "blob", "path": "weak.ovpn", "size": 200},
-                {"type": "blob", "path": "ok.ovpn", "size": 200},
-            ]
-        }; tree_res.raise_for_status.return_value = None
-        bodies = {
-            "no_ca.ovpn": b"client\ndev tun\nremote 93.184.216.34 1194\n",
-            "weak.ovpn": b"client\ndev tun\nremote 93.184.216.34 1194\ncipher BF-CBC\n<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n",
-            "ok.ovpn": b"client\ndev tun\nremote 93.184.216.34 1194\ncipher AES-256-GCM\n<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n",
-        }
-        def fake_get(url, headers=None, **kwargs):
-            seen_headers[url] = dict(headers or {})
-            if url.endswith("/repos/owner/repo"):
-                return repo_res
-            if "/git/trees/" in url:
-                return tree_res
-            name = url.rsplit("/", 1)[-1]
-            r = mock.Mock()
-            r.raise_for_status.return_value = None
-            r.iter_content.return_value = [bodies[name]]
-            return r
-        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_secret_test"}), \
-             mock.patch.object(fetch_servers.requests, "get", side_effect=fake_get):
-            out = fetch_servers.fetch_github_ovpn_repository("owner/repo", "owner/repo")
-        self.assertEqual(len(out), 1)
-        for url, hdrs in seen_headers.items():
-            if "raw.githubusercontent.com" in url:
-                self.assertNotIn("Authorization", hdrs)
-
     def test_udp_probe_uses_zero_initial_packet_id(self):
         sent = []
         fake_sock = mock.Mock()
@@ -361,40 +328,6 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIsNone(srv["longitude"])
         self.assertIsNone(srv["utc_offset_seconds"])
         self.assertNotIn("`", srv["city"])
-
-    def test_github_scraper_falls_back_to_tokenless_archive_on_403(self):
-        import io, tarfile
-        buf = io.BytesIO()
-        valid = b"client\ndev tun\nremote 93.184.216.34 1194\ncipher AES-256-GCM\n<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n"
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            info = tarfile.TarInfo("repo-main/good.ovpn")
-            info.size = len(valid)
-            tf.addfile(info, io.BytesIO(valid))
-            sym = tarfile.TarInfo("repo-main/evil.ovpn")
-            sym.type = tarfile.SYMTYPE
-            sym.linkname = "/etc/passwd"
-            tf.addfile(sym)
-        tar_bytes = buf.getvalue()
-        seen_headers = {}
-
-        def fake_get(url, headers=None, **kwargs):
-            seen_headers[url] = dict(headers or {})
-            if "api.github.com" in url:
-                r = mock.Mock()
-                r.raise_for_status.side_effect = fetch_servers.requests.HTTPError("403 rate limited")
-                return r
-            r = mock.Mock()
-            r.raise_for_status.return_value = None
-            r.iter_content.return_value = [tar_bytes]
-            return r
-
-        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_secret_test"}), \
-             mock.patch.object(fetch_servers.requests, "get", side_effect=fake_get):
-            out = fetch_servers.fetch_github_ovpn_repository("owner/repo", "owner/repo")
-        self.assertEqual(len(out), 1)
-        for url, hdrs in seen_headers.items():
-            if "/archive/HEAD.tar.gz" in url:
-                self.assertNotIn("Authorization", hdrs)
 
 
 if __name__=="__main__": unittest.main()
