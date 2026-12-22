@@ -740,49 +740,312 @@ def install_openvpn_client():
         return False
 
 
-def make_safe_test_profile(ovpn_text: str):
-    """Strip executable hooks and route-changing directives from third-party profiles."""
+ALLOWED_INLINE_CRYPTO_TAGS = frozenset({
+    "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "extra-certs",
+})
+
+ALLOWED_CIPHERS = frozenset({
+    "AES-128-GCM", "AES-192-GCM", "AES-256-GCM", "CHACHA20-POLY1305",
+    "AES-128-CBC", "AES-192-CBC", "AES-256-CBC",
+    "AES-128-CFB", "AES-256-CFB", "AES-128-OFB", "AES-256-OFB",
+})
+
+ALLOWED_AUTH_DIGESTS = frozenset({
+    "SHA1", "SHA224", "SHA256", "SHA384", "SHA512",
+})
+
+ALLOWED_PROTOS = frozenset({
+    "udp", "udp4", "udp6", "tcp", "tcp4", "tcp6",
+    "tcp-client", "tcp4-client", "tcp6-client",
+})
+
+SAFE_OVPN_NO_ARG_DIRECTIVES = frozenset({
+    "client", "tls-client", "nobind", "persist-key", "persist-tun",
+    "auth-nocache", "float", "fast-io", "remote-random",
+    "mute-replay-warnings", "tls-exit", "pull",
+})
+
+SAFE_OVPN_INT_DIRECTIVES = frozenset({
+    "verb", "mute", "tun-mtu", "mssfix", "fragment", "ping",
+    "ping-restart", "ping-exit", "reneg-sec", "hand-window",
+    "connect-retry-max", "connect-timeout", "explicit-exit-notify",
+    "rcvbuf", "sndbuf", "inactive", "key-direction",
+})
+
+SAFE_CRYPTO_LINE_RE = re.compile(
+    r"^(?:-----BEGIN [A-Z0-9 ]+-----|-----END [A-Z0-9 ]+-----|"
+    r"[A-Za-z0-9+/=]{1,256}|[0-9a-fA-F]{1,128}|"
+    r"(?:Proc-Type|DEK-Info):\s*[A-Za-z0-9,._ -]+|"
+    r"#.*|\s*)$"
+)
+
+SAFE_TLS_CIPHER_RE = re.compile(r"^[A-Za-z0-9:_@+-]{3,512}$")
+SAFE_X509_NAME_RE = re.compile(r"^[A-Za-z0-9._:=/* -]{1,256}$")
+
+
+def is_public_ipv4(host: str) -> bool:
+    """Return True only for globally routable public IPv4 addresses."""
+    if not host or not isinstance(host, str):
+        return False
+    try:
+        addr = ipaddress.IPv4Address(host.strip())
+    except ValueError:
+        return False
+    cgnat = ipaddress.IPv4Network("100.64.0.0/10")
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+        and addr not in cgnat
+    )
+
+
+def _normalize_directive(token: str) -> str:
+    d = token.strip().lower()
+    if d.startswith("--"):
+        d = d[2:]
+    return d
+
+
+def _is_safe_inline_crypto_line(line: str) -> bool:
+    return bool(SAFE_CRYPTO_LINE_RE.match(line.strip()))
+
+
+def _sanitize_ovpn_allowlist(
+    ovpn_text: str,
+    *,
+    allow_auth_user_pass: bool,
+    allow_redirect_gateway: bool,
+    allow_pull_filter: bool,
+    pinned_ip: str = None,
+    pinned_port: int = None,
+    pinned_proto: str = None,
+    enforce_tls_12: bool = False,
+):
+    """Strict allowlist sanitizer shared by E2E testing and published profile patching."""
     output = []
-    in_inline_block = False
-    skip_inline_block = False
-    for raw_line in ovpn_text.splitlines():
+    in_block = None
+    keep_block = False
+    block_lines = []
+    remote_emitted = False
+
+    for raw_line in ovpn_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         stripped = raw_line.strip()
-        if in_inline_block:
-            if stripped.startswith("</"):
-                in_inline_block = False
-                if not skip_inline_block:
-                    output.append(raw_line)
-                skip_inline_block = False
-            elif not skip_inline_block:
-                output.append(raw_line)
+        if in_block is not None:
+            close_match = re.match(r"^</([A-Za-z0-9_-]+)>$", stripped)
+            if close_match and close_match.group(1).lower() == in_block:
+                if keep_block:
+                    block_lines.append(f"</{in_block}>")
+                    output.extend(block_lines)
+                in_block = None
+                keep_block = False
+                block_lines = []
+            elif keep_block:
+                if _is_safe_inline_crypto_line(stripped):
+                    block_lines.append(stripped)
             continue
+
         if not stripped or stripped.startswith(("#", ";")):
-            output.append(raw_line)
-            continue
-        if stripped.startswith("<") and not stripped.startswith("</"):
-            block_name = stripped[1:].split(">", 1)[0].strip().lower()
-            skip_inline_block = block_name == "auth-user-pass"
-            in_inline_block = True
-            if not skip_inline_block:
-                output.append(raw_line)
             continue
 
-        parts = stripped.split(None, 1)
-        directive = parts[0].lower()
-        if directive in {
-            "auth-user-pass", "daemon", "log", "log-append", "writepid",
-            "management", "plugin", "config", "up", "down", "route-up",
-            "ipchange", "client-connect", "client-disconnect", "learn-address",
-            "tls-verify", "script-security", "user", "group", "route",
-            "route-ipv6", "redirect-gateway", "redirect-private", "dhcp-option",
-            "setenv", "setenv-safe", "askpass", "auth-nocache",
-        }:
+        open_match = re.match(r"^<([A-Za-z0-9_-]+)>$", stripped)
+        if open_match:
+            tag = open_match.group(1).lower()
+            in_block = tag
+            keep_block = tag in ALLOWED_INLINE_CRYPTO_TAGS
+            block_lines = [f"<{tag}>"] if keep_block else []
             continue
-        if directive == "dev" and len(parts) > 1 and parts[1].strip().lower().startswith("tap"):
-            return None, "TAP profiles are not supported by this isolated test"
-        output.append(raw_line)
 
-    output.extend([
+        if re.match(r"^</([A-Za-z0-9_-]+)>$", stripped):
+            continue
+
+        tokens = stripped.split()
+        if not tokens:
+            continue
+        directive = _normalize_directive(tokens[0])
+        args = tokens[1:]
+
+        if directive == "dev":
+            if not args:
+                continue
+            dev_val = args[0].lower()
+            if dev_val.startswith("tap"):
+                return None, "TAP profiles are not supported"
+            if re.fullmatch(r"tun\d*", dev_val):
+                output.append(f"dev {dev_val}")
+            continue
+
+        if directive == "dev-type":
+            if args and args[0].lower() == "tun":
+                output.append("dev-type tun")
+            elif args and args[0].lower() == "tap":
+                return None, "TAP profiles are not supported"
+            continue
+
+        if directive == "proto":
+            if args and args[0].lower() in ALLOWED_PROTOS:
+                proto_val = args[0].lower()
+                if pinned_proto:
+                    proto_val = "tcp-client" if pinned_proto == "tcp" else "udp"
+                output.append(f"proto {proto_val}")
+            continue
+
+        if directive == "remote":
+            if pinned_ip and pinned_port:
+                if not is_public_ipv4(pinned_ip):
+                    return None, "remote endpoint is not a public IPv4 address"
+                if not remote_emitted:
+                    if pinned_proto in {"tcp", "udp"}:
+                        output.append(f"remote {pinned_ip} {pinned_port} {pinned_proto}")
+                    else:
+                        output.append(f"remote {pinned_ip} {pinned_port}")
+                    remote_emitted = True
+                continue
+            if len(args) >= 2 and args[1].isdigit():
+                port_num = int(args[1])
+                host_val = args[0]
+                if 1 <= port_num <= 65535 and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host_val):
+                    if is_valid_ipv4(host_val) and not is_public_ipv4(host_val):
+                        return None, "remote endpoint is not a public IPv4 address"
+                    proto_suffix = (
+                        f" {args[2].lower()}"
+                        if len(args) >= 3 and args[2].lower() in ALLOWED_PROTOS
+                        else ""
+                    )
+                    output.append(f"remote {host_val} {port_num}{proto_suffix}")
+                    remote_emitted = True
+            continue
+
+        if directive in SAFE_OVPN_NO_ARG_DIRECTIVES:
+            if not args:
+                output.append(directive)
+            continue
+
+        if directive == "resolv-retry":
+            if len(args) == 1 and (args[0].lower() == "infinite" or (args[0].isdigit() and int(args[0]) <= 3600)):
+                output.append(f"resolv-retry {args[0].lower()}")
+            continue
+
+        if directive == "keepalive":
+            if len(args) == 2 and all(a.isdigit() and 1 <= int(a) <= 3600 for a in args):
+                output.append(f"keepalive {args[0]} {args[1]}")
+            continue
+
+        if directive == "connect-retry":
+            if 1 <= len(args) <= 2 and all(a.isdigit() and 1 <= int(a) <= 300 for a in args):
+                output.append("connect-retry " + " ".join(args))
+            continue
+
+        if directive in SAFE_OVPN_INT_DIRECTIVES:
+            if len(args) == 1 and args[0].isdigit():
+                val = int(args[0])
+                if directive == "key-direction" and val not in (0, 1):
+                    continue
+                if val <= 10_000_000:
+                    output.append(f"{directive} {val}")
+            continue
+
+        if directive == "cipher":
+            if len(args) == 1 and args[0].upper() in ALLOWED_CIPHERS:
+                output.append(f"cipher {args[0].upper()}")
+            continue
+
+        if directive == "data-ciphers":
+            if len(args) == 1:
+                ciphers = [c.upper() for c in args[0].split(":") if c.upper() in ALLOWED_CIPHERS]
+                if ciphers:
+                    output.append("data-ciphers " + ":".join(ciphers))
+            continue
+
+        if directive == "data-ciphers-fallback":
+            if len(args) == 1 and args[0].upper() in ALLOWED_CIPHERS:
+                output.append(f"data-ciphers-fallback {args[0].upper()}")
+            continue
+
+        if directive == "auth":
+            if len(args) == 1 and args[0].upper() in ALLOWED_AUTH_DIGESTS:
+                output.append(f"auth {args[0].upper()}")
+            continue
+
+        if directive == "remote-cert-tls":
+            if len(args) == 1 and args[0].lower() == "server":
+                output.append("remote-cert-tls server")
+            continue
+
+        if directive == "tls-version-min":
+            if len(args) == 1 and args[0] in {"1.2", "1.3"}:
+                output.append(f"tls-version-min {args[0]}")
+            elif len(args) == 1 and args[0] in {"1.0", "1.1"} and not enforce_tls_12:
+                output.append(f"tls-version-min {args[0]}")
+            continue
+
+        if directive == "tls-version-max":
+            if len(args) == 1 and args[0] in {"1.2", "1.3"}:
+                output.append(f"tls-version-max {args[0]}")
+            continue
+
+        if directive in {"tls-cipher", "tls-ciphersuites"}:
+            if len(args) == 1 and SAFE_TLS_CIPHER_RE.match(args[0]):
+                output.append(f"{directive} {args[0]}")
+            continue
+
+        if directive == "verify-x509-name":
+            joined = " ".join(args)
+            if args and SAFE_X509_NAME_RE.match(joined):
+                output.append(f"verify-x509-name {joined}")
+            continue
+
+        if directive == "auth-user-pass":
+            # Only bare directive is ever allowed; never allow a file path argument.
+            if allow_auth_user_pass and not args:
+                output.append("auth-user-pass")
+            continue
+
+        if directive == "redirect-gateway" and allow_redirect_gateway:
+            safe_flags = [a.lower() for a in args if a.lower() in {"def1", "bypass-dhcp", "autolocal", "local"}]
+            output.append(("redirect-gateway " + " ".join(safe_flags)).strip())
+            continue
+
+        if directive == "pull-filter" and allow_pull_filter:
+            lowered = stripped.lower()
+            if lowered in {
+                'pull-filter ignore "route-ipv6"',
+                'pull-filter ignore "ifconfig-ipv6"',
+                'pull-filter ignore "dhcp-option dns"',
+            }:
+                output.append(stripped)
+            continue
+
+        # Everything else is dropped by the strict allowlist.
+
+    if pinned_ip and pinned_port and not remote_emitted:
+        if not is_public_ipv4(pinned_ip):
+            return None, "remote endpoint is not a public IPv4 address"
+        output.append(f"remote {pinned_ip} {pinned_port}")
+
+    return "\n".join(output) + "\n", None
+
+
+def make_safe_test_profile(ovpn_text: str, pinned_ip: str = None, pinned_port: int = None, pinned_proto: str = None):
+    """Build an isolated E2E test profile using a strict directive allowlist."""
+    cleaned, reason = _sanitize_ovpn_allowlist(
+        ovpn_text,
+        allow_auth_user_pass=False,
+        allow_redirect_gateway=False,
+        allow_pull_filter=False,
+        pinned_ip=pinned_ip,
+        pinned_port=pinned_port,
+        pinned_proto=pinned_proto,
+        enforce_tls_12=False,
+    )
+    if cleaned is None:
+        return None, reason
+
+    overrides = [
         "",
         "# OneVPN isolated end-to-end test overrides",
         "route-nopull",
@@ -792,17 +1055,26 @@ def make_safe_test_profile(ovpn_text: str):
         "persist-key",
         "persist-tun",
         "verb 3",
-    ])
-    return "\n".join(output) + "\n", None
+    ]
+    return cleaned.rstrip() + "\n" + "\n".join(overrides) + "\n", None
 
 
 def run_openvpn_end_to_end(item: dict):
     """Establish a real tunnel and verify HTTPS egress without changing the default route."""
-    profile, reason = make_safe_test_profile(item["_ovpn_text"])
+    pinned_ip = item.get("ip")
+    pinned_port = item.get("port")
+    if pinned_ip and not is_public_ipv4(pinned_ip):
+        return False, "endpoint IP is not a public IPv4 address"
+    profile, reason = make_safe_test_profile(
+        item["_ovpn_text"],
+        pinned_ip=pinned_ip,
+        pinned_port=pinned_port,
+        pinned_proto=item.get("protocol"),
+    )
     if not profile:
         return False, reason
     needs_auth = bool(re.search(
-        r"(?im)^\s*auth-user-pass(?:\s|$)|<auth-user-pass>",
+        r"(?im)^\s*(?:--)?auth-user-pass(?:\s|$)|<auth-user-pass>",
         item["_ovpn_text"],
     ))
     username = str(item.get("username") or "")
@@ -811,6 +1083,11 @@ def run_openvpn_end_to_end(item: dict):
         return False, "profile requires credentials that are not available"
     if not os.path.exists("/dev/net/tun"):
         return False, "runner has no /dev/net/tun device"
+
+    safe_env = {
+        "PATH": os.environ.get("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"),
+        "LANG": "C.UTF-8",
+    }
 
     with tempfile.TemporaryDirectory(prefix="onevpn-e2e-") as temp_dir:
         config_path = os.path.join(temp_dir, "test.ovpn")
@@ -824,15 +1101,14 @@ def run_openvpn_end_to_end(item: dict):
         pid_path = os.path.join(temp_dir, "openvpn.pid")
         with open(config_path, "w", encoding="utf-8") as handle:
             handle.write(profile)
-        # Pre-create the log as the runner user so the non-root Python process
-        # can read it after OpenVPN (started via sudo) writes to the same file.
+        os.chmod(config_path, 0o600)
+        # Pre-create log and PID files owned by the runner user inside the 0o700 temp dir.
         with open(log_path, "w", encoding="utf-8"):
             pass
-        os.chmod(log_path, 0o666)
-        # Keep the PID file runner-readable for reliable cleanup of the sudo child.
+        os.chmod(log_path, 0o644)
         with open(pid_path, "w", encoding="utf-8"):
             pass
-        os.chmod(pid_path, 0o666)
+        os.chmod(pid_path, 0o644)
 
         process = None
         route_ip = None
@@ -847,6 +1123,7 @@ def run_openvpn_end_to_end(item: dict):
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=safe_env,
                 start_new_session=True,
             )
 
@@ -919,7 +1196,7 @@ def run_openvpn_end_to_end(item: dict):
                     "--connect-timeout", "8", "--max-time", "12",
                     "https://api.ipify.org",
                 ],
-                capture_output=True, text=True, timeout=15,
+                capture_output=True, text=True, timeout=15, env=safe_env,
             )
             if egress.returncode != 0:
                 error_detail = (egress.stderr or egress.stdout).strip()

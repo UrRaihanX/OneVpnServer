@@ -196,4 +196,48 @@ class GeoEnrichmentTests(unittest.TestCase):
             self.assertIsNone(rec[key])
         self.assertFalse(rec["geo_ok"])
 
+
+class SecurityHardeningTests(unittest.TestCase):
+    def test_make_safe_test_profile_blocks_dash_prefix_and_connection_bypass(self):
+        malicious = "\n".join([
+            "client",
+            "dev tun",
+            "proto udp",
+            "remote 93.184.216.34 1194",
+            "--plugin /tmp/evil.so",
+            "--config /etc/shadow",
+            "--log /etc/cron.d/pwn",
+            "--status /tmp/leak 1",
+            "tls-export-cert /tmp/certs",
+            "http-proxy 169.254.169.254 80",
+            "socks-proxy 127.0.0.1 1080",
+            "ca /etc/passwd",
+            "<connection>",
+            "remote 127.0.0.1 80",
+            "http-proxy 169.254.169.254 80",
+            "</connection>",
+            "<ca>",
+            "-----BEGIN CERTIFICATE-----",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A",
+            "-----END CERTIFICATE-----",
+            "</ca>",
+        ])
+        safe, err = fetch_servers.make_safe_test_profile(malicious, pinned_ip="93.184.216.34", pinned_port=1194)
+        self.assertIsNone(err)
+        for forbidden in (
+            "plugin", "/etc/shadow", "cron.d", "status", "tls-export-cert",
+            "http-proxy", "socks-proxy", "ca /etc/passwd", "<connection>", "169.254.169.254", "127.0.0.1",
+        ):
+            self.assertNotIn(forbidden, safe)
+        self.assertIn("remote 93.184.216.34 1194", safe)
+        self.assertIn("<ca>", safe)
+        self.assertIn("script-security 0", safe)
+
+    def test_make_safe_test_profile_rejects_private_ip_pin(self):
+        profile = "client\ndev tun\nremote 127.0.0.1 1194\n"
+        safe, err = fetch_servers.make_safe_test_profile(profile, pinned_ip="127.0.0.1", pinned_port=1194)
+        self.assertIsNone(safe)
+        self.assertIn("public IPv4", err)
+
+
 if __name__=="__main__": unittest.main()
