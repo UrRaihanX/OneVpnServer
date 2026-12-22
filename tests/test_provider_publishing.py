@@ -285,5 +285,39 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("remote 93.184.216.34 1194 udp", item["ovpn_text"])
         self.assertNotIn("rebind.example", item["ovpn_text"])
 
+    def test_github_scraper_omits_token_on_raw_and_rejects_unsafe_profiles(self):
+        seen_headers = {}
+        repo_res = mock.Mock(); repo_res.json.return_value = {"default_branch": "main"}; repo_res.raise_for_status.return_value = None
+        tree_res = mock.Mock(); tree_res.json.return_value = {
+            "tree": [
+                {"type": "blob", "path": "no_ca.ovpn", "size": 100},
+                {"type": "blob", "path": "weak.ovpn", "size": 200},
+                {"type": "blob", "path": "ok.ovpn", "size": 200},
+            ]
+        }; tree_res.raise_for_status.return_value = None
+        bodies = {
+            "no_ca.ovpn": b"client\ndev tun\nremote 93.184.216.34 1194\n",
+            "weak.ovpn": b"client\ndev tun\nremote 93.184.216.34 1194\ncipher BF-CBC\n<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n",
+            "ok.ovpn": b"client\ndev tun\nremote 93.184.216.34 1194\ncipher AES-256-GCM\n<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n",
+        }
+        def fake_get(url, headers=None, **kwargs):
+            seen_headers[url] = dict(headers or {})
+            if url.endswith("/repos/owner/repo"):
+                return repo_res
+            if "/git/trees/" in url:
+                return tree_res
+            name = url.rsplit("/", 1)[-1]
+            r = mock.Mock()
+            r.raise_for_status.return_value = None
+            r.iter_content.return_value = [bodies[name]]
+            return r
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_secret_test"}), \
+             mock.patch.object(fetch_servers.requests, "get", side_effect=fake_get):
+            out = fetch_servers.fetch_github_ovpn_repository("owner/repo", "owner/repo")
+        self.assertEqual(len(out), 1)
+        for url, hdrs in seen_headers.items():
+            if "raw.githubusercontent.com" in url:
+                self.assertNotIn("Authorization", hdrs)
+
 
 if __name__=="__main__": unittest.main()
