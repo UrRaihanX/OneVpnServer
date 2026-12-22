@@ -104,6 +104,32 @@ def make_server_id(ip: str, port: int, proto: str, source: str = "vpngate") -> s
 
 
 
+NON_PUBLIC_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+
+
+def is_routable_ipv4(host: str) -> bool:
+    """Return False for private, loopback, link-local, CGNAT, multicast, or reserved IPv4."""
+    if not is_valid_ipv4(host):
+        return False
+    try:
+        addr = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return not any(addr in net for net in NON_PUBLIC_IPV4_NETWORKS)
+
+
 def is_valid_ipv4(host: str) -> bool:
     match = IPV4_RE.match(host)
     if not match:
@@ -112,21 +138,38 @@ def is_valid_ipv4(host: str) -> bool:
 
 
 def resolve_host(host: str):
-    """IPv4 হলে সরাসরি রিটার্ন করে, আর ডোমেইন নেম হলে DNS রিজলভ করে IPv4 বের করে।"""
+    """IPv4 হলে সরাসরি রিটার্ন করে, আর ডোমেইন নেম হলে DNS রিজলভ করে পাবলিক IPv4 বের করে।"""
     if is_valid_ipv4(host):
-        return host
+        return host if is_routable_ipv4(host) else None
     with _dns_lock:
         if host in _dns_cache:
             return _dns_cache[host]
     try:
         resolved_ip = socket.gethostbyname(host)
-        if not is_valid_ipv4(resolved_ip):
+        if not is_routable_ipv4(resolved_ip):
             resolved_ip = None
     except Exception:
         resolved_ip = None
     with _dns_lock:
         _dns_cache[host] = resolved_ip
     return resolved_ip
+
+
+def pin_remote_ip(ovpn_text: str, ip: str, port: int) -> str:
+    """Rewrite remote lines to the validated IPv4 address to prevent DNS rebinding."""
+    out = []
+    pinned = False
+    for raw_line in ovpn_text.splitlines():
+        stripped = raw_line.strip()
+        m = re.match(r"^(?:--)?remote\s+([^\s#;]+)\s+(\d+)(?:\s+(tcp\S*|udp\S*))?", stripped, re.IGNORECASE)
+        if m:
+            if not pinned:
+                proto_part = f" {m.group(3).lower()}" if m.group(3) else ""
+                out.append(f"remote {ip} {port}{proto_part}")
+                pinned = True
+            continue
+        out.append(raw_line)
+    return "\n".join(out).rstrip() + "\n"
 
 
 def extract_server_endpoint(ovpn_text: str):
@@ -650,23 +693,27 @@ def fetch_riseup():
     )
 
 
+MAX_OVPN_BYTES = 256 * 1024
+
+
 def fetch_github_ovpn_repository(repository: str, source_name: str):
     """Fetch public .ovpn files from a GitHub repository using only requests."""
     candidates = []
-    github_headers = dict(HEADERS)
+    api_headers = dict(HEADERS)
     if os.environ.get("GITHUB_TOKEN"):
-        github_headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+        api_headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    raw_headers = dict(HEADERS)
     try:
         repo_response = requests.get(
             f"https://api.github.com/repos/{repository}",
-            headers=github_headers, timeout=(8, 20),
+            headers=api_headers, timeout=(8, 20),
         )
         repo_response.raise_for_status()
         default_branch = repo_response.json().get("default_branch") or "main"
 
         tree_response = requests.get(
             f"https://api.github.com/repos/{repository}/git/trees/{default_branch}?recursive=1",
-            headers=github_headers, timeout=(8, 30),
+            headers=api_headers, timeout=(8, 30),
         )
         tree_response.raise_for_status()
         tree = tree_response.json()
@@ -678,16 +725,48 @@ def fetch_github_ovpn_repository(repository: str, source_name: str):
             for entry in tree.get("tree", [])
             if entry.get("type") == "blob"
             and entry.get("path", "").lower().endswith(".ovpn")
+            and (entry.get("size") or 0) <= MAX_OVPN_BYTES
         ][:100]
 
         def download_profile(path):
             try:
                 raw_url = f"https://raw.githubusercontent.com/{repository}/{quote(default_branch, safe='')}/{quote(path, safe='/')}"
-                response = requests.get(raw_url, headers=github_headers, timeout=(8, 20))
+                # Never send GITHUB_TOKEN to raw.githubusercontent.com for public third-party repos.
+                response = requests.get(raw_url, headers=raw_headers, timeout=(8, 20), stream=True)
                 response.raise_for_status()
-                profile = response.text
-                if re.search(r"(?im)^\s*remote\s+\S+\s+\d+", profile) and re.search(r"(?im)^\s*dev\s+\S+", profile):
-                    return {"ovpn_text": profile, "country": "Unknown", "country_code": "XX", "source": source_name, "username": "", "password": "", "requires_auth": bool(re.search(r"(?im)^\s*auth-user-pass(?:\s|$)", profile)), "publishable": True}
+                chunks = []
+                total = 0
+                for chunk in response.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_OVPN_BYTES:
+                        return None
+                    chunks.append(chunk)
+                profile = b"".join(chunks).decode("utf-8", errors="ignore")
+                if not (
+                    re.search(r"(?im)^\s*(?:--)?remote\s+\S+\s+\d+", profile)
+                    and re.search(r"(?im)^\s*(?:--)?dev\s+tun\d*\b", profile)
+                    and "<ca>" in profile.lower()
+                    and "-----BEGIN CERTIFICATE-----" in profile
+                ):
+                    return None
+                if re.search(r"(?im)^\s*(?:--)?cipher\s+(?:bf-|des-|rc2-|cast5-|none\b)", profile):
+                    return None
+                if re.search(r"(?im)^\s*(?:--)?auth\s+none\b", profile):
+                    return None
+                if "<auth-user-pass>" in profile.lower():
+                    return None
+                return {
+                    "ovpn_text": profile,
+                    "country": "Unknown",
+                    "country_code": "XX",
+                    "source": source_name,
+                    "username": "",
+                    "password": "",
+                    "requires_auth": bool(re.search(r"(?im)^\s*(?:--)?auth-user-pass(?:\s|$)", profile)),
+                    "publishable": True,
+                }
             except Exception as exc:
                 print(f"{source_name}: skipped {path}: {exc}")
             return None
@@ -1420,7 +1499,13 @@ def deduplicate_candidates(raw_candidates):
         if not ip:
             continue
         key = (ip, port, proto)
-        item.update({"ip": ip, "port": port, "protocol": proto, "has_tls_key": has_tls_key})
+        item.update({
+            "ip": ip,
+            "port": port,
+            "protocol": proto,
+            "has_tls_key": has_tls_key,
+            "ovpn_text": pin_remote_ip(item["ovpn_text"], ip, port),
+        })
         previous = unique_map.get(key)
         priority = source_priority.get(str(item.get("source", "")).lower(), 99)
         old_priority = source_priority.get(str(previous.get("source", "")).lower(), 100) if previous else 100

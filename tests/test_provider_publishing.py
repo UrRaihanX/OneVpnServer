@@ -272,5 +272,18 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("remote 93.184.216.34 443", patched)
         self.assertIn("<ca>", patched)
 
+    def test_private_and_reserved_ips_rejected_and_hostname_pinned(self):
+        for bad_ip in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1"):
+            ip, _, _, _ = fetch_servers.extract_server_endpoint(f"client\nremote {bad_ip} 1194\n")
+            self.assertIsNone(ip, f"Expected {bad_ip} to be rejected")
+        with mock.patch.object(fetch_servers.socket, "gethostbyname", return_value="93.184.216.34"):
+            unique = fetch_servers.deduplicate_candidates([
+                {"ovpn_text": "client\ndev tun\nremote rebind.example 1194 udp\n", "source": "VPNGate"},
+            ])
+        item = next(iter(unique.values()))
+        self.assertEqual(item["ip"], "93.184.216.34")
+        self.assertIn("remote 93.184.216.34 1194 udp", item["ovpn_text"])
+        self.assertNotIn("rebind.example", item["ovpn_text"])
+
 
 if __name__=="__main__": unittest.main()
