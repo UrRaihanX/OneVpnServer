@@ -362,5 +362,39 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIsNone(srv["utc_offset_seconds"])
         self.assertNotIn("`", srv["city"])
 
+    def test_github_scraper_falls_back_to_tokenless_archive_on_403(self):
+        import io, tarfile
+        buf = io.BytesIO()
+        valid = b"client\ndev tun\nremote 93.184.216.34 1194\ncipher AES-256-GCM\n<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n"
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo("repo-main/good.ovpn")
+            info.size = len(valid)
+            tf.addfile(info, io.BytesIO(valid))
+            sym = tarfile.TarInfo("repo-main/evil.ovpn")
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "/etc/passwd"
+            tf.addfile(sym)
+        tar_bytes = buf.getvalue()
+        seen_headers = {}
+
+        def fake_get(url, headers=None, **kwargs):
+            seen_headers[url] = dict(headers or {})
+            if "api.github.com" in url:
+                r = mock.Mock()
+                r.raise_for_status.side_effect = fetch_servers.requests.HTTPError("403 rate limited")
+                return r
+            r = mock.Mock()
+            r.raise_for_status.return_value = None
+            r.iter_content.return_value = [tar_bytes]
+            return r
+
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_secret_test"}), \
+             mock.patch.object(fetch_servers.requests, "get", side_effect=fake_get):
+            out = fetch_servers.fetch_github_ovpn_repository("owner/repo", "owner/repo")
+        self.assertEqual(len(out), 1)
+        for url, hdrs in seen_headers.items():
+            if "/archive/HEAD.tar.gz" in url:
+                self.assertNotIn("Authorization", hdrs)
+
 
 if __name__=="__main__": unittest.main()

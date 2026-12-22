@@ -11,10 +11,11 @@ import ssl
 import threading
 import subprocess
 import tempfile
+import tarfile
 import ipaddress
 from urllib.parse import quote
 import requests
-from io import StringIO
+from io import BytesIO, StringIO
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -777,38 +778,90 @@ def fetch_github_ovpn_repository(repository: str, source_name: str):
                         return None
                     chunks.append(chunk)
                 profile = b"".join(chunks).decode("utf-8", errors="ignore")
-                if not (
-                    re.search(r"(?im)^\s*(?:--)?remote\s+\S+\s+\d+", profile)
-                    and re.search(r"(?im)^\s*(?:--)?dev\s+tun\d*\b", profile)
-                    and "<ca>" in profile.lower()
-                    and "-----BEGIN CERTIFICATE-----" in profile
-                ):
-                    return None
-                if re.search(r"(?im)^\s*(?:--)?cipher\s+(?:bf-|des-|rc2-|cast5-|none\b)", profile):
-                    return None
-                if re.search(r"(?im)^\s*(?:--)?auth\s+none\b", profile):
-                    return None
-                if "<auth-user-pass>" in profile.lower():
-                    return None
-                return {
-                    "ovpn_text": profile,
-                    "country": "Unknown",
-                    "country_code": "XX",
-                    "source": source_name,
-                    "username": "",
-                    "password": "",
-                    "requires_auth": bool(re.search(r"(?im)^\s*(?:--)?auth-user-pass(?:\s|$)", profile)),
-                    "publishable": True,
-                }
+                return _candidate_from_scraped_ovpn(profile, source_name)
             except Exception as exc:
                 print(f"{source_name}: skipped {path}: {exc}")
             return None
         with ThreadPoolExecutor(max_workers=min(12, max(1, len(paths)))) as pool:
             candidates.extend(item for item in pool.map(download_profile, paths) if item)
     except Exception as exc:
-        print(f"{source_name} Error: {exc}")
+        print(f"{source_name} API fetch failed ({exc}); trying tokenless archive fallback...")
+        candidates.extend(_fetch_github_tarball_ovpn(repository, source_name, raw_headers))
     print(f"{source_name}: collected {len(candidates)} public .ovpn profiles")
     return candidates
+
+
+MAX_TARBALL_BYTES = 16 * 1024 * 1024
+
+
+def _candidate_from_scraped_ovpn(profile, source_name):
+    if not (
+        re.search(r"(?im)^\s*(?:--)?remote\s+\S+\s+\d+", profile)
+        and re.search(r"(?im)^\s*(?:--)?dev\s+tun\d*\b", profile)
+        and "<ca>" in profile.lower()
+        and "-----BEGIN CERTIFICATE-----" in profile
+    ):
+        return None
+    if re.search(r"(?im)^\s*(?:--)?cipher\s+(?:bf-|des-|rc2-|cast5-|none\b)", profile):
+        return None
+    if re.search(r"(?im)^\s*(?:--)?auth\s+none\b", profile):
+        return None
+    if "<auth-user-pass>" in profile.lower():
+        return None
+    return {
+        "ovpn_text": profile,
+        "country": "Unknown",
+        "country_code": "XX",
+        "source": source_name,
+        "username": "",
+        "password": "",
+        "requires_auth": bool(re.search(r"(?im)^\s*(?:--)?auth-user-pass(?:\s|$)", profile)),
+        "publishable": True,
+    }
+
+
+def _fetch_github_tarball_ovpn(repository, source_name, raw_headers):
+    """Fetches a public GitHub repository archive without GITHUB_TOKEN and reads .ovpn files in memory."""
+    url = f"https://github.com/{repository}/archive/HEAD.tar.gz"
+    results = []
+    try:
+        response = requests.get(url, headers=raw_headers, timeout=(10, 30), stream=True)
+        response.raise_for_status()
+        chunks = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=32768):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_TARBALL_BYTES:
+                raise ValueError(f"Archive exceeds {MAX_TARBALL_BYTES} byte limit")
+            chunks.append(chunk)
+        archive_bytes = b"".join(chunks)
+        with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:gz") as tf:
+            seen = 0
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                if not member.name.lower().endswith(".ovpn"):
+                    continue
+                if member.size <= 0 or member.size > MAX_OVPN_BYTES:
+                    continue
+                seen += 1
+                if seen > 100:
+                    break
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                data = extracted.read(MAX_OVPN_BYTES + 1)
+                if len(data) > MAX_OVPN_BYTES:
+                    continue
+                profile = data.decode("utf-8", errors="ignore")
+                cand = _candidate_from_scraped_ovpn(profile, source_name)
+                if cand:
+                    results.append(cand)
+    except Exception as exc:
+        print(f"{source_name} archive fallback error: {exc}")
+    return results
 
 
 def fetch_fox3000foxy():
