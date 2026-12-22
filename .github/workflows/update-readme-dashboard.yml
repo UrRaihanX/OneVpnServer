@@ -18,12 +18,14 @@ concurrency:
 jobs:
   update-dashboard:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Get latest server metadata
         run: |
@@ -32,7 +34,7 @@ jobs:
 
       - name: Regenerate dashboard from live metadata
         run: |
-          python - <<'PY'
+          python3 - <<'PY'
           import json
           import re
           from collections import Counter
@@ -139,6 +141,8 @@ jobs:
           PY
 
       - name: Commit and push README changes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -148,4 +152,5 @@ jobs:
             exit 0
           fi
           git commit -m "chore: sync README dashboard with latest server data"
-          git push origin HEAD:main
+          AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
