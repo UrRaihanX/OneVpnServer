@@ -112,6 +112,41 @@ jobs:
           print(f"Validated bundle with {len(servers)} servers.")
           PY
 
+      - name: Sign server manifests (Ed25519)
+        env:
+          MANIFEST_SIGNING_PRIVATE_KEY: ${{ secrets.MANIFEST_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "${MANIFEST_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "MANIFEST_SIGNING_PRIVATE_KEY secret not set; publishing unsigned manifests."
+            exit 0
+          fi
+          python3 -m pip install --quiet "cryptography>=43.0.0,<47.0.0"
+          python3 - <<'PY'
+          import base64, os
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+          raw = os.environ["MANIFEST_SIGNING_PRIVATE_KEY"].strip()
+          if "BEGIN" in raw:
+              key = serialization.load_pem_private_key(raw.encode("utf-8"), password=None)
+              if not isinstance(key, Ed25519PrivateKey):
+                  raise SystemExit("MANIFEST_SIGNING_PRIVATE_KEY is not an Ed25519 key")
+          else:
+              seed = base64.b64decode(raw, validate=True)
+              if len(seed) != 32:
+                  raise SystemExit("Raw Ed25519 seed must be 32 bytes")
+              key = Ed25519PrivateKey.from_private_bytes(seed)
+
+          for name in ("servers_meta.json", "servers.json"):
+              path = os.path.join("dist", name)
+              with open(path, "rb") as f:
+                  data = f.read()
+              sig_b64 = base64.b64encode(key.sign(data)).decode("ascii")
+              with open(path + ".sig", "w", encoding="ascii") as f:
+                  f.write(sig_b64 + "\n")
+          print("Signed servers_meta.json and servers.json with Ed25519.")
+          PY
+
       - name: Publish single-commit data branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -122,6 +157,9 @@ jobs:
           git config user.name "OneVPN Bot"
           git config user.email "bot@onevpn.local"
           git add servers_meta.json servers.json configs/
+          for sig in servers_meta.json.sig servers.json.sig; do
+            if [ -f "$sig" ]; then git add "$sig"; fi
+          done
           git commit -m "Auto-update OneVPN servers"
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
@@ -133,4 +171,6 @@ jobs:
         run: |
           curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json" || true
           curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json.sig" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json.sig" || true
           jq -r '.servers[].config_path' dist/servers_meta.json | grep -E '^configs/[A-Za-z0-9._-]+\.ovpn$' | xargs -r -P 8 -I {} curl -fsSL --max-time 10 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/{}" -o /dev/null || true

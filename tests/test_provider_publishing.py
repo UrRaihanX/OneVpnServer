@@ -329,5 +329,35 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIsNone(srv["utc_offset_seconds"])
         self.assertNotIn("`", srv["city"])
 
+    def test_sign_manifest_produces_verifiable_ed25519_signatures(self):
+        import base64, sign_manifest
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.exceptions import InvalidSignature
+
+        key = Ed25519PrivateKey.generate()
+        seed_b64 = base64.b64encode(
+            key.private_bytes(
+                serialization.Encoding.Raw,
+                serialization.PrivateFormat.Raw,
+                serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        pub = key.public_key()
+        rec = ProviderPublishingTests().record("vpngate", ip="93.184.216.34")
+        with tempfile.TemporaryDirectory() as temp:
+            out = os.path.join(temp, "dist")
+            fetch_servers.write_output_bundle([rec], out)
+            written = sign_manifest.sign_bundle(out, seed_b64)
+            self.assertEqual(len(written), 2)
+            for name in ("servers_meta.json", "servers.json"):
+                with open(os.path.join(out, name), "rb") as f:
+                    raw = f.read()
+                with open(os.path.join(out, name + ".sig"), encoding="ascii") as f:
+                    sig = base64.b64decode(f.read().strip())
+                pub.verify(sig, raw)
+                with self.assertRaises(InvalidSignature):
+                    pub.verify(sig, raw + b" ")
+
 
 if __name__=="__main__": unittest.main()
