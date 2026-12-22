@@ -212,8 +212,9 @@ def check_tcp_health(ip: str, port: int, has_tls_key: bool = False):
                 return True, connect_ping_ms
             sock.settimeout(HEALTH_CHECK_TIMEOUT)
             # TCP transport frames each OpenVPN packet with a 2-byte network-order length.
+            # P_CONTROL_HARD_RESET_CLIENT_V2: opcode=7 (0x38), 8B session_id, 1B ack_len=0, 4B packet_id=0.
             session_id = os.urandom(8)
-            packet = b"\x38" + session_id + b"\x00\x00\x00\x01\x00"
+            packet = b"\x38" + session_id + b"\x00" + (0).to_bytes(4, "big")
             sock.sendall(len(packet).to_bytes(2, "big") + packet)
 
             header = b""
@@ -248,8 +249,8 @@ def check_tcp_health(ip: str, port: int, has_tls_key: bool = False):
 def check_udp_health(ip: str, port: int, has_tls_key: bool = False):
     """Check UDP reachability without treating a successful send as a response."""
     if has_tls_key:
-        # Riseup advertises TCP and UDP on the same gateway port (notably 53).
-        # A real TCP connect provides measured RTT; UDP send success proves nothing.
+        # TLS-keyed UDP listeners silently drop unauthenticated probes; use companion TCP
+        # connect only for initial RTT measurement and rely on E2E tunnel verification.
         return check_tcp_health(ip, port, has_tls_key=True)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -257,9 +258,10 @@ def check_udp_health(ip: str, port: int, has_tls_key: bool = False):
     try:
         sock.connect((ip, port))
         session_id = os.urandom(8)
-        for packet_id in range(1, 4):
+        for attempt in range(3):
             start_time = time.monotonic()
-            probe_packet = b"\x38" + session_id + b"\x00" + packet_id.to_bytes(4, "big")
+            # Initial HARD_RESET_CLIENT_V2 uses message_packet_id = 0.
+            probe_packet = b"\x38" + session_id + b"\x00" + (0).to_bytes(4, "big")
             try:
                 sock.send(probe_packet)
                 data = sock.recv(2048)
@@ -267,7 +269,7 @@ def check_udp_health(ip: str, port: int, has_tls_key: bool = False):
                     ping_ms = max(1, int((time.monotonic() - start_time) * 1000))
                     return True, ping_ms
             except socket.timeout:
-                if packet_id < 3:
+                if attempt < 2:
                     continue
                 return False, None
             except ConnectionRefusedError:
@@ -1332,7 +1334,11 @@ def run_end_to_end_checks(healthy_servers: list):
     passed = checked = 0
     failed_ids, failed_groups = set(), set()
     for (source, proto), candidates in sorted(grouped.items()):
-        candidates = sorted(candidates, key=lambda x: x.get("ping_ms", float("inf")))
+        # Verify TLS-keyed candidates first since unauthenticated probes only check TCP reachability.
+        candidates = sorted(
+            candidates,
+            key=lambda x: (0 if x.get("_has_tls_key") else 1, x.get("ping_ms", float("inf"))),
+        )
         checked += 1
         attempted = candidates[:4]
         protocol_passed = False
@@ -1418,6 +1424,7 @@ def process_server(item):
         "speed_mbps": float(item.get("speed_mbps", 0.0) or 0.0),
         "source": item["source"],
         "_publishable": bool(item.get("publishable", True)),
+        "_has_tls_key": bool(item.get("has_tls_key", False)),
         "username": item.get("username", ""),
         "password": item.get("password", ""),
         "config_path": config_path,
@@ -1449,7 +1456,11 @@ def write_output_bundle(healthy_servers: list, output_dir: str) -> None:
     full_servers = []
 
     for original in healthy_servers:
-        server = {key: value for key, value in original.items() if key not in {"_ovpn_text", "_publishable"}}
+        server = {
+            key: value
+            for key, value in original.items()
+            if key not in {"_ovpn_text", "_publishable", "_has_tls_key"}
+        }
         ovpn_text = original["_ovpn_text"]
         ovpn_file = os.path.join(staging_dir, server["config_path"])
         os.makedirs(os.path.dirname(ovpn_file), exist_ok=True)

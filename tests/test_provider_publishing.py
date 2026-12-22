@@ -319,5 +319,18 @@ class SecurityHardeningTests(unittest.TestCase):
             if "raw.githubusercontent.com" in url:
                 self.assertNotIn("Authorization", hdrs)
 
+    def test_udp_probe_uses_zero_initial_packet_id(self):
+        sent = []
+        fake_sock = mock.Mock()
+        fake_sock.send.side_effect = lambda p: sent.append(p)
+        fake_sock.recv.return_value = b"\x40" + b"\x00" * 13  # opcode 8 (HARD_RESET_SERVER_V2)
+        with mock.patch.object(fetch_servers.socket, "socket", return_value=fake_sock):
+            alive, ping = fetch_servers.check_udp_health("93.184.216.34", 1194, has_tls_key=False)
+        self.assertTrue(alive)
+        self.assertIsNotNone(ping)
+        self.assertEqual(len(sent[0]), 14)
+        self.assertEqual(sent[0][0], 0x38)
+        self.assertEqual(sent[0][9:14], b"\x00\x00\x00\x00\x00")
+
 
 if __name__=="__main__": unittest.main()
