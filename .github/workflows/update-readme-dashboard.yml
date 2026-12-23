@@ -18,12 +18,14 @@ concurrency:
 jobs:
   update-dashboard:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Get latest server metadata
         run: |
@@ -32,25 +34,29 @@ jobs:
 
       - name: Regenerate dashboard from live metadata
         run: |
-          python - <<'PY'
+          python3 - <<'PY'
           import json
           import re
           from collections import Counter
+
+          def clean_cell(val, fallback="Unknown"):
+              text = re.sub(r"[\x00-\x1f\x7f|`<>\\\[\]]+", "", str(val or "")).strip()
+              return text[:60] or fallback
 
           with open("/tmp/servers_meta.json", encoding="utf-8") as f:
               metadata = json.load(f)
 
           servers = metadata.get("servers", [])
           total = len(servers)
-          countries = Counter((s.get("country") or "Unknown") for s in servers)
+          countries = Counter(clean_cell(s.get("country")) for s in servers)
           protocols = Counter((s.get("protocol") or "unknown").lower() for s in servers)
           udp = protocols.get("udp", 0)
           tcp = protocols.get("tcp", 0)
 
           flags = {}
           for server in servers:
-              country = server.get("country") or "Unknown"
-              flag = server.get("flag_emoji")
+              country = clean_cell(server.get("country"))
+              flag = clean_cell(server.get("flag_emoji"), fallback="")
               if flag:
                   flags.setdefault(country, flag)
 
@@ -135,6 +141,8 @@ jobs:
           PY
 
       - name: Commit and push README changes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -144,4 +152,5 @@ jobs:
             exit 0
           fi
           git commit -m "chore: sync README dashboard with latest server data"
-          git push origin HEAD:main
+          AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main

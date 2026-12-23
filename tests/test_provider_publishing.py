@@ -14,22 +14,23 @@ class ProviderPublishingTests(unittest.TestCase):
     def test_provider_ids_do_not_collide(self):
         endpoint=("198.51.100.10",1194,"udp")
         ids={fetch_servers.make_server_id(*endpoint,source=x) for x in
-             ("vpngate","riseup","fox3000foxy/OVPN-Configs-scraper")}
-        self.assertEqual(len(ids),3)
+             ("vpngate","riseup")}
+        self.assertEqual(len(ids),2)
 
-    def test_publish_three_approved_sources(self):
-        records=[self.record("vpngate"),self.record("riseup",ip="198.51.100.11"),
-          self.record("fox3000foxy/OVPN-Configs-scraper",ip="198.51.100.12")]
+    def test_publish_approved_sources(self):
+        records=[self.record("vpngate"),self.record("riseup",ip="198.51.100.11")]
         with tempfile.TemporaryDirectory() as temp:
             out=os.path.join(temp,"dist"); fetch_servers.write_output_bundle(records,out)
             with open(os.path.join(out,"servers_meta.json"),encoding="utf-8") as f: payload=json.load(f)
             self.assertEqual({x["source"].lower() for x in payload["servers"]},
-              {"vpngate","riseup","fox3000foxy/ovpn-configs-scraper"})
-            self.assertEqual(payload["total_servers"],3)
+              {"vpngate","riseup"})
+            self.assertEqual(payload["total_servers"],2)
 
-    def test_calyx_rejected(self):
-        with tempfile.TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError,"non-approved"):
-            fetch_servers.write_output_bundle([self.record("calyx")],os.path.join(temp,"dist"))
+    def test_calyx_and_scraped_sources_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for rejected in ("calyx", "fox3000foxy/OVPN-Configs-scraper"):
+                with self.assertRaisesRegex(ValueError,"non-approved"):
+                    fetch_servers.write_output_bundle([self.record(rejected)],os.path.join(temp,"dist"))
 
     def test_tls_udp_never_uses_bare_send_false_positive(self):
         with mock.patch.object(fetch_servers,"check_tcp_health",return_value=(False,None)) as tcp, \
@@ -80,7 +81,7 @@ class ProviderPublishingTests(unittest.TestCase):
     def test_dedup_prefers_vpngate(self):
         profile="client\nremote 198.51.100.1 1194 udp\n"
         unique=fetch_servers.deduplicate_candidates([
-          {"ovpn_text":profile,"source":"fox3000foxy/OVPN-Configs-scraper"},
+          {"ovpn_text":profile,"source":"riseup"},
           {"ovpn_text":profile,"source":"VPNGate"}])
         self.assertEqual(next(iter(unique.values()))["source"],"VPNGate")
 
@@ -195,5 +196,168 @@ class GeoEnrichmentTests(unittest.TestCase):
         for key in ("city", "region_name", "timezone", "mobile", "proxy", "hosting"):
             self.assertIsNone(rec[key])
         self.assertFalse(rec["geo_ok"])
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def test_make_safe_test_profile_blocks_dash_prefix_and_connection_bypass(self):
+        malicious = "\n".join([
+            "client",
+            "dev tun",
+            "proto udp",
+            "remote 93.184.216.34 1194",
+            "--plugin /tmp/evil.so",
+            "--config /etc/shadow",
+            "--log /etc/cron.d/pwn",
+            "--status /tmp/leak 1",
+            "tls-export-cert /tmp/certs",
+            "http-proxy 169.254.169.254 80",
+            "socks-proxy 127.0.0.1 1080",
+            "ca /etc/passwd",
+            "<connection>",
+            "remote 127.0.0.1 80",
+            "http-proxy 169.254.169.254 80",
+            "</connection>",
+            "<ca>",
+            "-----BEGIN CERTIFICATE-----",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A",
+            "-----END CERTIFICATE-----",
+            "</ca>",
+        ])
+        safe, err = fetch_servers.make_safe_test_profile(malicious, pinned_ip="93.184.216.34", pinned_port=1194)
+        self.assertIsNone(err)
+        for forbidden in (
+            "plugin", "/etc/shadow", "cron.d", "status", "tls-export-cert",
+            "http-proxy", "socks-proxy", "ca /etc/passwd", "<connection>", "169.254.169.254", "127.0.0.1",
+        ):
+            self.assertNotIn(forbidden, safe)
+        self.assertIn("remote 93.184.216.34 1194", safe)
+        self.assertIn("<ca>", safe)
+        self.assertIn("script-security 0", safe)
+
+    def test_make_safe_test_profile_rejects_private_ip_pin(self):
+        profile = "client\ndev tun\nremote 127.0.0.1 1194\n"
+        safe, err = fetch_servers.make_safe_test_profile(profile, pinned_ip="127.0.0.1", pinned_port=1194)
+        self.assertIsNone(safe)
+        self.assertIn("public IPv4", err)
+
+    def test_patch_ovpn_config_allowlist_strips_dangerous_directives(self):
+        raw = "\n".join([
+            "client",
+            "dev tun",
+            "proto tcp",
+            "remote 93.184.216.34 443",
+            "log /tmp/overwrite",
+            "writepid /tmp/pid",
+            "management-client",
+            "daemon",
+            "http-proxy 1.2.3.4 8080",
+            "--script-security 2",
+            "tls-version-min 1.0",
+            "cipher BF-CBC",
+            "auth none",
+            "<connection>",
+            "http-proxy evil.example 8080",
+            "</connection>",
+            "<ca>",
+            "-----BEGIN CERTIFICATE-----",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A",
+            "-----END CERTIFICATE-----",
+            "</ca>",
+        ])
+        patched = fetch_servers.patch_ovpn_config(raw, False)
+        for bad in (
+            "log ", "writepid", "management", "daemon", "http-proxy",
+            "script-security", "tls-version-min 1.0", "BF-CBC", "auth none", "<connection>", "evil.example",
+        ):
+            self.assertNotIn(bad, patched)
+        self.assertIn("remote 93.184.216.34 443", patched)
+        self.assertIn("<ca>", patched)
+
+    def test_private_and_reserved_ips_rejected_and_hostname_pinned(self):
+        for bad_ip in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1"):
+            ip, _, _, _ = fetch_servers.extract_server_endpoint(f"client\nremote {bad_ip} 1194\n")
+            self.assertIsNone(ip, f"Expected {bad_ip} to be rejected")
+        with mock.patch.object(fetch_servers.socket, "gethostbyname", return_value="93.184.216.34"):
+            unique = fetch_servers.deduplicate_candidates([
+                {"ovpn_text": "client\ndev tun\nremote rebind.example 1194 udp\n", "source": "VPNGate"},
+            ])
+        item = next(iter(unique.values()))
+        self.assertEqual(item["ip"], "93.184.216.34")
+        self.assertIn("remote 93.184.216.34 1194 udp", item["ovpn_text"])
+        self.assertNotIn("rebind.example", item["ovpn_text"])
+
+    def test_udp_probe_uses_zero_initial_packet_id(self):
+        sent = []
+        fake_sock = mock.Mock()
+        fake_sock.send.side_effect = lambda p: sent.append(p)
+        fake_sock.recv.return_value = b"\x40" + b"\x00" * 13  # opcode 8 (HARD_RESET_SERVER_V2)
+        with mock.patch.object(fetch_servers.socket, "socket", return_value=fake_sock):
+            alive, ping = fetch_servers.check_udp_health("93.184.216.34", 1194, has_tls_key=False)
+        self.assertTrue(alive)
+        self.assertIsNotNone(ping)
+        self.assertEqual(len(sent[0]), 14)
+        self.assertEqual(sent[0][0], 0x38)
+        self.assertEqual(sent[0][9:14], b"\x00\x00\x00\x00\x00")
+
+    def test_write_output_bundle_emits_matching_config_sha256(self):
+        import hashlib
+        rec = ProviderPublishingTests().record("vpngate", ip="93.184.216.34")
+        with tempfile.TemporaryDirectory() as temp:
+            out = os.path.join(temp, "dist")
+            fetch_servers.write_output_bundle([rec], out)
+            with open(os.path.join(out, "servers_meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            expected = hashlib.sha256(rec["_ovpn_text"].encode("utf-8")).hexdigest()
+            self.assertEqual(meta["servers"][0]["config_sha256"], expected)
+
+    def test_apply_geo_sanitizes_untrusted_http_metadata(self):
+        srv = {"country": "Unknown", "country_code": "XX"}
+        fetch_servers.apply_geo(srv, {
+            "country": "Japan\n|<script>",
+            "countryCode": "JP",
+            "continent": "Asia",
+            "continentCode": "AS",
+            "lat": 999.0,
+            "lon": -200.0,
+            "offset": 999999,
+            "city": "Tokyo\x00`bad`",
+        })
+        self.assertNotIn("<", srv["country"])
+        self.assertNotIn("|", srv["country"])
+        self.assertIsNone(srv["latitude"])
+        self.assertIsNone(srv["longitude"])
+        self.assertIsNone(srv["utc_offset_seconds"])
+        self.assertNotIn("`", srv["city"])
+
+    def test_sign_manifest_produces_verifiable_ed25519_signatures(self):
+        import base64, sign_manifest
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.exceptions import InvalidSignature
+
+        key = Ed25519PrivateKey.generate()
+        seed_b64 = base64.b64encode(
+            key.private_bytes(
+                serialization.Encoding.Raw,
+                serialization.PrivateFormat.Raw,
+                serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        pub = key.public_key()
+        rec = ProviderPublishingTests().record("vpngate", ip="93.184.216.34")
+        with tempfile.TemporaryDirectory() as temp:
+            out = os.path.join(temp, "dist")
+            fetch_servers.write_output_bundle([rec], out)
+            written = sign_manifest.sign_bundle(out, seed_b64)
+            self.assertEqual(len(written), 2)
+            for name in ("servers_meta.json", "servers.json"):
+                with open(os.path.join(out, name), "rb") as f:
+                    raw = f.read()
+                with open(os.path.join(out, name + ".sig"), encoding="ascii") as f:
+                    sig = base64.b64decode(f.read().strip())
+                pub.verify(sig, raw)
+                with self.assertRaises(InvalidSignature):
+                    pub.verify(sig, raw + b" ")
+
 
 if __name__=="__main__": unittest.main()
