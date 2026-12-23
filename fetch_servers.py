@@ -22,6 +22,10 @@ HEALTH_CHECK_TIMEOUT = float(os.environ.get("HEALTH_CHECK_TIMEOUT", "2.0"))
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "30"))
 MIN_SERVERS_THRESHOLD = int(os.environ.get("MIN_SERVERS_THRESHOLD", "5"))
 MAX_PING_MS = int(os.environ.get("MAX_PING_MS", "800"))
+E2E_TIME_BUDGET_SECONDS = float(os.environ.get("E2E_TIME_BUDGET_SECONDS", "240"))
+E2E_MAX_TESTS_PER_GROUP = int(os.environ.get("E2E_MAX_TESTS_PER_GROUP", "12"))
+E2E_SHARED_INFRA_TARGET_PASSES = int(os.environ.get("E2E_SHARED_INFRA_TARGET_PASSES", "3"))
+E2E_SHARED_INFRA_MAX_ATTEMPTS = int(os.environ.get("E2E_SHARED_INFRA_MAX_ATTEMPTS", "4"))
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "dist")
 DATA_BRANCH = os.environ.get("DATA_BRANCH", "data")
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "UrRaihanX/OneVpnServer")
@@ -1278,8 +1282,11 @@ def run_openvpn_end_to_end(item: dict):
                         pass
 
 
+SHARED_INFRA_SOURCES = frozenset({"riseup"})
+
+
 def run_end_to_end_checks(healthy_servers: list):
-    """Verify each publishable source/protocol pair; exclude entirely broken groups."""
+    """Run time-bounded E2E checks across each publishable source/protocol group."""
     if os.environ.get("RUN_E2E_TESTS", "1").strip().lower() in {"0", "false", "no"}:
         print("VPN E2E checks disabled by RUN_E2E_TESTS.")
         return healthy_servers
@@ -1294,44 +1301,82 @@ def run_end_to_end_checks(healthy_servers: list):
         if server.get("_publishable", True) and server.get("protocol") in {"tcp", "udp"}:
             key = (str(server.get("source", "")).lower(), server["protocol"])
             grouped.setdefault(key, []).append(server)
-    passed = checked = 0
+
+    groups = sorted(grouped.items())
+    overall_deadline = time.monotonic() + max(0.0, E2E_TIME_BUDGET_SECONDS)
+    passed_groups = checked_groups = 0
+    total_server_passes = total_server_attempts = 0
     failed_ids, failed_groups = set(), set()
-    for (source, proto), candidates in sorted(grouped.items()):
+
+    for idx, ((source, proto), candidates) in enumerate(groups):
         # Verify TLS-keyed candidates first since unauthenticated probes only check TCP reachability.
         candidates = sorted(
             candidates,
             key=lambda x: (0 if x.get("_has_tls_key") else 1, x.get("ping_ms", float("inf"))),
         )
-        checked += 1
-        attempted = candidates[:4]
-        protocol_passed = False
+        checked_groups += 1
+        remaining_groups = len(groups) - idx
+        remaining_budget = max(0.0, overall_deadline - time.monotonic())
+        group_start = time.monotonic()
+        group_deadline = group_start + (remaining_budget / remaining_groups)
+
+        is_shared_infra = source in SHARED_INFRA_SOURCES
+        max_attempts = max(1, E2E_SHARED_INFRA_MAX_ATTEMPTS if is_shared_infra else E2E_MAX_TESTS_PER_GROUP)
+        target_passes = max(1, E2E_SHARED_INFRA_TARGET_PASSES) if is_shared_infra else None
+
+        attempted = candidates[:max_attempts]
+        group_passes = 0
+        group_attempts = 0
         reasons = []
+
         for server in attempted:
+            if group_attempts > 0 and time.monotonic() >= group_deadline:
+                print(
+                    f"{source.upper()} E2E BUDGET REACHED ({proto.upper()}): "
+                    f"stopping after {group_attempts} attempt(s) ({group_passes} passed)."
+                )
+                break
+            group_attempts += 1
+            total_server_attempts += 1
             ok, detail = run_openvpn_end_to_end(server)
             print(f"{source.upper()} E2E {'PASS' if ok else 'ATTEMPT FAILED'}: {proto.upper()} "
                   f"{server['ip']}:{server['port']} - {detail}")
             if ok:
-                passed += 1
-                protocol_passed = True
-                break
-            failed_ids.add(server.get("id"))
-            reasons.append(f"{server['ip']}:{server['port']}: {detail}")
-        if not protocol_passed:
+                group_passes += 1
+                total_server_passes += 1
+                if target_passes is not None and group_passes >= target_passes:
+                    break
+            else:
+                failed_ids.add(server.get("id"))
+                reasons.append(f"{server['ip']}:{server['port']}: {detail}")
+
+        elapsed = time.monotonic() - group_start
+        if group_passes > 0:
+            passed_groups += 1
+            print(
+                f"{source.upper()} E2E GROUP PASS ({proto.upper()}): "
+                f"{group_passes}/{group_attempts} candidate(s) passed in {elapsed:.1f}s."
+            )
+        else:
             failed_groups.add((source, proto))
-            print(f"{source.upper()} E2E GROUP EXCLUDED: {proto.upper()} all {len(attempted)} "
+            print(f"{source.upper()} E2E GROUP EXCLUDED: {proto.upper()} all {group_attempts} "
                   f"attempted candidate(s) failed. Reason: {'; '.join(reasons) or 'no candidates'}")
+
     expected = {"vpngate": "VPNGate", "riseup": "RiseupVPN"}
-    for source,label in expected.items():
-        for proto in ("tcp","udp"):
-            if (source,proto) not in grouped:
+    for source, label in expected.items():
+        for proto in ("tcp", "udp"):
+            if (source, proto) not in grouped:
                 print(f"{label} E2E {proto.upper()}: NOT AVAILABLE (no health-checked profile)")
-    print(f"VPN E2E summary: {passed}/{checked} available provider/protocol checks passed.")
+    print(
+        f"VPN E2E summary: {passed_groups}/{checked_groups} available provider/protocol checks passed "
+        f"({total_server_passes}/{total_server_attempts} individual server checks passed)."
+    )
     before = len(healthy_servers)
     healthy_servers = [server for server in healthy_servers
-        if (str(server.get("source","")).lower(),server.get("protocol")) not in failed_groups
+        if (str(server.get("source", "")).lower(), server.get("protocol")) not in failed_groups
         and server.get("id") not in failed_ids]
     if before != len(healthy_servers):
-        print(f"Excluded {before-len(healthy_servers)} profile(s), including every member of "
+        print(f"Excluded {before - len(healthy_servers)} profile(s), including every member of "
               f"{len(failed_groups)} source/protocol group(s) that failed E2E.")
     return healthy_servers
 
