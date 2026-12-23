@@ -670,7 +670,7 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
                     continue
                 location = gateway.get("location") or "Unknown"
                 location_info = locations.get(location, {}) if isinstance(locations, dict) else {}
-                country = ""
+                country = str(location_info.get("name") or location or "Unknown").strip() or "Unknown"
                 country_code = normalize_country_code(location_info.get("country_code"))
 
                 lines = [
@@ -1253,12 +1253,29 @@ def run_openvpn_end_to_end(item: dict):
                         ["sudo", "kill", "-TERM", openvpn_pid],
                         capture_output=True, timeout=5,
                     )
+                    if process and process.poll() is None:
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            subprocess.run(
+                                ["sudo", "kill", "-KILL", openvpn_pid],
+                                capture_output=True, timeout=5,
+                            )
+                            process.wait(timeout=5)
                 elif process and process.poll() is None:
                     process.terminate()
-                    process.wait(timeout=5)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
             except Exception:
                 if process and process.poll() is None:
                     process.kill()
+                    try:
+                        process.wait(timeout=2)
+                    except Exception:
+                        pass
 
 
 def run_end_to_end_checks(healthy_servers: list):
@@ -1522,11 +1539,14 @@ def main():
     print("Per-source publishable servers: " + ", ".join(f"{label}={source_counts.get(slug, 0)}" for label, slug in (("VPNGate", "vpngate"), ("RiseupVPN", "riseup"))))
 
     if len(publishable_servers) < MIN_SERVERS_THRESHOLD:
-        print(
+        message = (
             f"Safety guard triggered: only {len(publishable_servers)} publishable live servers found "
-            f"(minimum required: {MIN_SERVERS_THRESHOLD}). Skipping output generation."
+            f"(minimum required: {MIN_SERVERS_THRESHOLD}). Skipping output generation to keep existing data."
         )
-        return
+        print(message)
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            print(f"::error::{message}")
+        return 2
 
     print(f"Running GeoIP lookup for {len(publishable_servers)} publishable live servers...")
     enrich_with_geoip(publishable_servers)
@@ -1541,7 +1561,8 @@ def main():
         f"servers_meta.json ({meta_kb:.1f} KB), servers.json ({full_kb:.1f} KB), "
         f"and {len(publishable_servers)} individual .ovpn files in {OUTPUT_DIR}/configs/."
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
