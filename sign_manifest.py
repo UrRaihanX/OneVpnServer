@@ -30,13 +30,16 @@ def load_private_key(raw_value: str) -> Ed25519PrivateKey:
     return Ed25519PrivateKey.from_private_bytes(seed)
 
 
+REQUIRED_MANIFESTS = ("servers_meta.json", "servers.json")
+
+
 def sign_bundle(output_dir: str, raw_key: str) -> list[str]:
     key = load_private_key(raw_key)
     written = []
-    for name in ("servers_meta.json", "servers.json"):
+    for name in REQUIRED_MANIFESTS:
         target = os.path.join(output_dir, name)
         if not os.path.isfile(target):
-            continue
+            raise FileNotFoundError(f"Required manifest file not found: {target}")
         with open(target, "rb") as f:
             payload = f.read()
         sig_b64 = base64.b64encode(key.sign(payload)).decode("ascii")
@@ -47,13 +50,21 @@ def sign_bundle(output_dir: str, raw_key: str) -> list[str]:
     return written
 
 
-def main() -> int:
-    output_dir = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("OUTPUT_DIR", "dist")
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    output_dir = args[0] if args else os.environ.get("OUTPUT_DIR", "dist")
     raw_key = os.environ.get("MANIFEST_SIGNING_PRIVATE_KEY", "").strip()
     if not raw_key:
-        print("MANIFEST_SIGNING_PRIVATE_KEY not set; skipping manifest signing.")
-        return 0
-    written = sign_bundle(output_dir, raw_key)
+        print(
+            "ERROR: MANIFEST_SIGNING_PRIVATE_KEY is not set; refusing to publish unsigned manifests.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        written = sign_bundle(output_dir, raw_key)
+    except Exception as exc:
+        print(f"ERROR: Failed to sign manifests: {exc}", file=sys.stderr)
+        return 1
     print(f"Signed {len(written)} manifest file(s) with Ed25519.")
     return 0
 
