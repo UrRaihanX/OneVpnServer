@@ -12,8 +12,10 @@ import threading
 import subprocess
 import tempfile
 import ipaddress
+from datetime import timezone
 from urllib.parse import quote
 import requests
+from cryptography import x509
 from io import StringIO
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +28,8 @@ E2E_TIME_BUDGET_SECONDS = float(os.environ.get("E2E_TIME_BUDGET_SECONDS", "240")
 E2E_MAX_TESTS_PER_GROUP = int(os.environ.get("E2E_MAX_TESTS_PER_GROUP", "12"))
 E2E_SHARED_INFRA_TARGET_PASSES = int(os.environ.get("E2E_SHARED_INFRA_TARGET_PASSES", "3"))
 E2E_SHARED_INFRA_MAX_ATTEMPTS = int(os.environ.get("E2E_SHARED_INFRA_MAX_ATTEMPTS", "4"))
+HISTORY_INPUT_PATH = os.environ.get("HISTORY_INPUT_PATH", "")
+HISTORY_MAX_RUNS = int(os.environ.get("HISTORY_MAX_RUNS", "48"))
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "dist")
 DATA_BRANCH = os.environ.get("DATA_BRANCH", "data")
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "UrRaihanX/OneVpnServer")
@@ -1342,6 +1346,8 @@ def run_end_to_end_checks(healthy_servers: list):
             print(f"{source.upper()} E2E {'PASS' if ok else 'ATTEMPT FAILED'}: {proto.upper()} "
                   f"{server['ip']}:{server['port']} - {detail}")
             if ok:
+                server["e2e_verified"] = True
+                server["last_verified_unix"] = int(time.time())
                 group_passes += 1
                 total_server_passes += 1
                 if target_passes is not None and group_passes >= target_passes:
@@ -1388,18 +1394,176 @@ def filter_max_ping_servers(servers: list):
         print(f"Excluded {len(servers)-len(kept)} server(s) above MAX_PING_MS={MAX_PING_MS} or without valid latency.")
     return kept
 
+PEM_CERT_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+    re.S,
+)
+
+
+def _extract_block_min_expiry(ovpn_text: str, tag: str):
+    block_match = re.search(rf"<{tag}>(.*?)</{tag}>", ovpn_text, re.IGNORECASE | re.S)
+    if not block_match:
+        return None
+    expiries = []
+    for cert_pem in PEM_CERT_RE.findall(block_match.group(1)):
+        try:
+            cert = x509.load_pem_x509_certificate(cert_pem.encode("ascii", errors="ignore"))
+            if hasattr(cert, "not_valid_after_utc"):
+                ts = int(cert.not_valid_after_utc.timestamp())
+            else:
+                ts = int(cert.not_valid_after.replace(tzinfo=timezone.utc).timestamp())
+            expiries.append(ts)
+        except Exception:
+            continue
+    return min(expiries) if expiries else None
+
+
+def extract_ovpn_cert_expiry(ovpn_text: str) -> dict:
+    """Extract X.509 expiry timestamps from inline <cert> and <ca> blocks."""
+    client_expiry = _extract_block_min_expiry(ovpn_text, "cert")
+    ca_expiry = _extract_block_min_expiry(ovpn_text, "ca")
+    known = [ts for ts in (client_expiry, ca_expiry) if ts is not None]
+    return {
+        "cert_not_after_unix": min(known) if known else None,
+        "client_cert_not_after_unix": client_expiry,
+        "ca_cert_not_after_unix": ca_expiry,
+    }
+
+
+def build_client_ping_config(ip: str, port: int, proto: str, has_tls_key: bool = False) -> dict:
+    """Build additive client-side ping metadata supporting both TCP and UDP servers."""
+    normalized_proto = str(proto or "udp").lower()
+    if normalized_proto == "tcp":
+        method = "tcp_connect"
+    elif has_tls_key:
+        method = "tcp_connect_companion"
+    else:
+        method = "openvpn_udp_reset"
+    return {
+        "protocol": normalized_proto,
+        "host": ip,
+        "port": int(port),
+        "method": method,
+        "has_tls_key": bool(has_tls_key),
+    }
+
+
+def load_uptime_history(path: str) -> dict:
+    """Load rolling uptime history JSON from previous run; return empty state if missing/invalid."""
+    if not path or not os.path.isfile(path):
+        return {"max_window": HISTORY_MAX_RUNS, "servers": {}}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        servers = data.get("servers", {})
+        if not isinstance(servers, dict):
+            return {"max_window": HISTORY_MAX_RUNS, "servers": {}}
+        cleaned = {}
+        for sid, entry in servers.items():
+            if not isinstance(sid, str) or not isinstance(entry, dict):
+                continue
+            hist = "".join(ch for ch in str(entry.get("h", "")) if ch in {"0", "1"})[-HISTORY_MAX_RUNS:]
+            if hist:
+                cleaned[sid] = {
+                    "h": hist,
+                    "last_seen_unix": int(entry.get("last_seen_unix", 0) or 0),
+                }
+        return {"max_window": HISTORY_MAX_RUNS, "servers": cleaned}
+    except Exception:
+        return {"max_window": HISTORY_MAX_RUNS, "servers": {}}
+
+
+def compute_server_score(server: dict) -> int:
+    """Compute a 0-100 quality score from ping, rolling uptime, E2E verification, and speed."""
+    ping_ms = server.get("ping_ms")
+    if isinstance(ping_ms, (int, float)) and ping_ms > 0:
+        if ping_ms <= 50:
+            ping_pts = 40.0
+        elif ping_ms >= MAX_PING_MS:
+            ping_pts = 0.0
+        else:
+            span = max(1.0, float(MAX_PING_MS - 50))
+            ping_pts = 40.0 * (1.0 - (float(ping_ms) - 50.0) / span)
+    else:
+        ping_pts = 0.0
+
+    uptime_pct = float(server.get("uptime_percent", 0.0) or 0.0)
+    uptime_checks = int(server.get("uptime_checks", 0) or 0)
+    if uptime_checks <= 0:
+        uptime_pts = 15.0
+    elif uptime_checks < 5:
+        # Smoothly blend from neutral starter score (15 pts) toward observed uptime as samples grow.
+        weight = uptime_checks / 5.0
+        uptime_pts = 15.0 * (1.0 - weight) + (uptime_pct / 100.0 * 25.0) * weight
+    else:
+        uptime_pts = (uptime_pct / 100.0) * 25.0
+
+    e2e_pts = 20.0 if server.get("e2e_verified") else 0.0
+
+    speed_mbps = float(server.get("speed_mbps", 0.0) or 0.0)
+    if speed_mbps > 0:
+        speed_pts = min(15.0, (speed_mbps / 50.0) * 15.0)
+    else:
+        # Providers like RiseupVPN do not report advertised Mbps; assign neutral midpoint.
+        speed_pts = 8.0
+
+    return max(0, min(100, int(round(ping_pts + uptime_pts + e2e_pts + speed_pts))))
+
+
+def apply_history_and_scores(servers: list, prev_history: dict, now_unix: int | None = None) -> dict:
+    """Update rolling uptime history with current live servers and attach uptime & score fields."""
+    ts = int(time.time()) if now_unix is None else int(now_unix)
+    window = max(1, int(HISTORY_MAX_RUNS))
+    prev_servers = prev_history.get("servers", {}) if isinstance(prev_history, dict) else {}
+    live_ids = {s["id"] for s in servers}
+    next_servers = {}
+
+    for server in servers:
+        sid = server["id"]
+        old_hist = str(prev_servers.get(sid, {}).get("h", ""))
+        new_hist = (old_hist + "1")[-window:]
+        checks = len(new_hist)
+        up = new_hist.count("1")
+        server["uptime_percent"] = round((up / checks) * 100.0, 1) if checks else 100.0
+        server["uptime_checks"] = checks
+        server["score"] = compute_server_score(server)
+        next_servers[sid] = {"h": new_hist, "last_seen_unix": ts}
+
+    for sid, entry in prev_servers.items():
+        if sid in live_ids:
+            continue
+        new_hist = (str(entry.get("h", "")) + "0")[-window:]
+        if "1" in new_hist:
+            next_servers[sid] = {
+                "h": new_hist,
+                "last_seen_unix": int(entry.get("last_seen_unix", 0) or 0),
+            }
+
+    return {
+        "max_window": window,
+        "last_updated_unix": ts,
+        "servers": next_servers,
+    }
+
+
 def process_server(item):
+    now_unix = int(time.time())
+    cert_info = extract_ovpn_cert_expiry(item["ovpn_text"])
+    if cert_info["cert_not_after_unix"] is not None and cert_info["cert_not_after_unix"] <= now_unix:
+        return None
+    has_tls_key = bool(item.get("has_tls_key", False))
     alive, ping_ms = check_server_health(
         item["ip"],
         item["port"],
         item["protocol"],
-        has_tls_key=item.get("has_tls_key", False),
+        has_tls_key=has_tls_key,
     )
     if not alive or ping_ms is None:
         return None
     cc = normalize_country_code(item["country_code"])
     server_id = make_server_id(item["ip"], item["port"], item["protocol"], item.get("source", "vpngate"))
     config_path = f"configs/{server_id}.ovpn"
+    verified_unix = int(time.time())
     return {
         "id": server_id,
         "ip": item["ip"],
@@ -1431,16 +1595,25 @@ def process_server(item):
         "speed_mbps": float(item.get("speed_mbps", 0.0) or 0.0),
         "source": item["source"],
         "_publishable": bool(item.get("publishable", True)),
-        "_has_tls_key": bool(item.get("has_tls_key", False)),
+        "_has_tls_key": has_tls_key,
         "username": item.get("username", ""),
         "password": item.get("password", ""),
         "config_path": config_path,
         "config_url": f"{CDN_BASE_URL}/{config_path}",
+        "client_ping": build_client_ping_config(item["ip"], item["port"], item["protocol"], has_tls_key),
+        "e2e_verified": False,
+        "last_verified_unix": verified_unix,
+        "cert_not_after_unix": cert_info["cert_not_after_unix"],
+        "client_cert_not_after_unix": cert_info["client_cert_not_after_unix"],
+        "ca_cert_not_after_unix": cert_info["ca_cert_not_after_unix"],
+        "uptime_percent": 100.0,
+        "uptime_checks": 1,
+        "score": 0,
         "_ovpn_text": item["ovpn_text"],
     }
 
 
-def write_output_bundle(healthy_servers: list, output_dir: str) -> None:
+def write_output_bundle(healthy_servers: list, output_dir: str, history_state: dict | None = None) -> None:
     """লাইটওয়েট servers_meta.json, আলাদা configs/*.ovpn এবং ব্যাকওয়ার্ড-কম্প্যাটিবল servers.json তৈরি করে।"""
     # Fail closed before touching the existing output. Only VPNGate and RiseupVPN are approved.
     healthy_servers = filter_max_ping_servers(healthy_servers)
@@ -1496,6 +1669,9 @@ def write_output_bundle(healthy_servers: list, output_dir: str) -> None:
         json.dump(meta_payload, f, separators=(",", ":"), ensure_ascii=False)
     with open(os.path.join(staging_dir, "servers.json"), "w", encoding="utf-8") as f:
         json.dump(full_payload, f, separators=(",", ":"), ensure_ascii=False)
+    if history_state is not None:
+        with open(os.path.join(staging_dir, "history.json"), "w", encoding="utf-8") as f:
+            json.dump(history_state, f, separators=(",", ":"), ensure_ascii=False)
     try:
         if os.path.exists(output_dir):
             backup_dir = output_dir + ".backup-" + str(os.getpid())
@@ -1596,8 +1772,13 @@ def main():
     print(f"Running GeoIP lookup for {len(publishable_servers)} publishable live servers...")
     enrich_with_geoip(publishable_servers)
 
-    publishable_servers.sort(key=lambda x: x["ping_ms"])
-    write_output_bundle(publishable_servers, OUTPUT_DIR)
+    prev_history = load_uptime_history(HISTORY_INPUT_PATH)
+    next_history = apply_history_and_scores(publishable_servers, prev_history)
+
+    publishable_servers.sort(
+        key=lambda x: (not x.get("e2e_verified", False), -x.get("score", 0), x["ping_ms"])
+    )
+    write_output_bundle(publishable_servers, OUTPUT_DIR, history_state=next_history)
 
     meta_kb = os.path.getsize(os.path.join(OUTPUT_DIR, "servers_meta.json")) / 1024
     full_kb = os.path.getsize(os.path.join(OUTPUT_DIR, "servers.json")) / 1024

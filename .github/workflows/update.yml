@@ -38,16 +38,26 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Validate Python syntax
-        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py
+        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py
 
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+
+      - name: Load previous uptime history
+        run: |
+          if git fetch origin data --depth=1 2>/dev/null && git show origin/data:history.json > prev_history.json 2>/dev/null; then
+            echo "Loaded previous history.json from data branch."
+          else
+            echo "No previous history.json found; starting fresh uptime window."
+            rm -f prev_history.json
+          fi
 
       - name: Fetch and Check VPN Servers
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           OUTPUT_DIR: dist
           DATA_BRANCH: data
+          HISTORY_INPUT_PATH: prev_history.json
         run: python fetch_servers.py
 
       - name: Check generated bundle
@@ -144,6 +154,7 @@ jobs:
           git config user.name "OneVPN Bot"
           git config user.email "bot@onevpn.local"
           git add servers_meta.json servers.json servers_meta.json.sig servers.json.sig configs/
+          if [ -f history.json ]; then git add history.json; fi
           git commit -m "Auto-update OneVPN servers"
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
@@ -185,3 +196,38 @@ jobs:
             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
             git push origin HEAD:main
+
+  notify-failure:
+    needs: [collect, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Send Telegram failure alert
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COLLECT_RESULT: ${{ needs.collect.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          python3 notify_telegram.py alert \
+            --title "Pipeline Failure" \
+            --message "collect=${COLLECT_RESULT}, publish=${PUBLISH_RESULT}
+          Run: ${RUN_URL}"
