@@ -1,0 +1,45 @@
+name: Data Freshness Watchdog
+
+on:
+  schedule:
+    # Off-peak schedule every 2 hours to alert if the data branch becomes stale.
+    - cron: '23 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-freshness-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check-freshness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch latest data branch metadata
+        run: |
+          git fetch origin data --depth=1
+          git show origin/data:servers_meta.json > /tmp/servers_meta.json
+
+      - name: Check freshness and alert Telegram if stale
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STALE_DATA_MAX_HOURS: "6"
+        run: python3 notify_telegram.py check-stale /tmp/servers_meta.json --max-age-hours 6
