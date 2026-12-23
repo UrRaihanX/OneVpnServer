@@ -108,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
         print(detail)
         if is_stale:
             send_telegram_message(f"[OneVpnServer] Stale Data Alert\n{detail}", token, chat_id)
+            if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+                print(f"::error::{detail}")
+            return 2
         return 0
 
     return 1

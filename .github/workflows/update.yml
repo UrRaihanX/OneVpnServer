@@ -45,7 +45,7 @@ jobs:
 
       - name: Load previous uptime history
         run: |
-          if git fetch origin data --depth=1 2>/dev/null && git show origin/data:history.json > prev_history.json 2>/dev/null; then
+          if git fetch origin data --depth=1 2>/dev/null && git show FETCH_HEAD:history.json > prev_history.json 2>/dev/null; then
             echo "Loaded previous history.json from data branch."
           else
             echo "No previous history.json found; starting fresh uptime window."
@@ -199,7 +199,7 @@ jobs:
 
   notify-failure:
     needs: [collect, publish]
-    if: failure()
+    if: always() && (needs.collect.result == 'failure' || needs.publish.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
