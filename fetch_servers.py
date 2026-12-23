@@ -693,6 +693,8 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
                     if not name or name in {
                         "client", "dev", "proto", "remote", "auth-user-pass",
                         "script-security", "up", "down", "ca", "cert", "key",
+                        "resolv-retry", "nobind", "persist-key", "persist-tun",
+                        "remote-cert-tls", "auth-nocache",
                     }:
                         continue
                     if isinstance(value, bool):

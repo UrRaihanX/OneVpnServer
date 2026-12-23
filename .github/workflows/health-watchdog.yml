@@ -35,7 +35,7 @@ jobs:
       - name: Fetch latest data branch metadata
         run: |
           git fetch origin data --depth=1
-          git show origin/data:servers_meta.json > /tmp/servers_meta.json
+          git show FETCH_HEAD:servers_meta.json > /tmp/servers_meta.json
 
       - name: Check freshness and alert Telegram if stale
         env:

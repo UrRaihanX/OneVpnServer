@@ -220,6 +220,48 @@ class SafetyGuardAndCollectorAuditTests(unittest.TestCase):
         self.assertEqual(candidates[0]["country"], "Paris")
         self.assertEqual(candidates[0]["country_code"], "FR")
 
+    def test_riseup_gateway_does_not_duplicate_baseline_directives(self):
+        provider_resp = mock.Mock()
+        provider_resp.json.return_value = {
+            "api_uri": "https://api.example.org",
+            "api_version": "3",
+            "ca_cert_uri": "https://example.org/ca.crt",
+        }
+        ca_resp = mock.Mock(text="-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+        gateways_resp = mock.Mock()
+        gateways_resp.json.return_value = {
+            "locations": {"paris": {"country_code": "FR", "name": "Paris"}},
+            "openvpn_configuration": {"nobind": True, "persist-key": True, "persist_tun": True, "verb": 3},
+            "gateways": [{
+                "ip_address": "198.51.100.21",
+                "location": "paris",
+                "capabilities": {
+                    "transport": [{"type": "openvpn", "protocols": ["udp"], "ports": ["53"]}]
+                },
+            }],
+        }
+        cert_resp = mock.Mock(
+            text=(
+                "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n"
+                "-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----\n"
+            )
+        )
+        for resp in (provider_resp, ca_resp, gateways_resp, cert_resp):
+            resp.raise_for_status.return_value = None
+
+        with mock.patch.object(
+            fetch_servers.requests,
+            "get",
+            side_effect=[provider_resp, ca_resp, gateways_resp, cert_resp],
+        ):
+            candidates = fetch_servers.fetch_leap_provider("RiseupVPN", "https://riseup.net/provider.json", "riseup")
+
+        lines = candidates[0]["ovpn_text"].splitlines()
+        self.assertEqual(lines.count("nobind"), 1)
+        self.assertEqual(lines.count("persist-key"), 1)
+        self.assertEqual(lines.count("persist-tun"), 1)
+        self.assertIn("verb 3", lines)
+
 
 class WorkflowConfigurationTests(unittest.TestCase):
     def test_update_workflow_uses_sign_manifest_and_dashboard_scripts(self):
@@ -230,13 +272,25 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertNotIn("publishing unsigned manifests", content)
         self.assertIn("servers_meta.json.sig servers.json.sig", content)
         self.assertIn("python3 update_readme_dashboard.py dist/servers_meta.json README.md", content)
+        self.assertIn("git show FETCH_HEAD:history.json", content)
+        self.assertNotIn("git show origin/data:", content)
+        self.assertIn("always() && (needs.collect.result == 'failure' || needs.publish.result == 'failure')", content)
 
     def test_readme_workflow_has_no_broken_data_branch_push_trigger(self):
         with open(os.path.join(REPO_ROOT, ".github/workflows/update-readme-dashboard.yml"), encoding="utf-8") as f:
             content = f.read()
         self.assertNotIn("branches:\n      - data", content)
         self.assertIn("workflow_dispatch:", content)
+        self.assertIn("git show FETCH_HEAD:servers_meta.json", content)
+        self.assertNotIn("git show origin/data:", content)
         self.assertIn("python3 update_readme_dashboard.py /tmp/servers_meta.json README.md", content)
+
+    def test_watchdog_workflow_uses_fetch_head(self):
+        with open(os.path.join(REPO_ROOT, ".github/workflows/health-watchdog.yml"), encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("git show FETCH_HEAD:servers_meta.json", content)
+        self.assertNotIn("git show origin/data:", content)
+        self.assertIn("notify_telegram.py check-stale", content)
 
 
 class TimeBoundedE2ETests(unittest.TestCase):

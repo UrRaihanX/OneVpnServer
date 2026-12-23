@@ -220,18 +220,37 @@ class TelegramAlertF3Tests(unittest.TestCase):
             self.assertEqual(age_h, 7.0)
             self.assertIn("stale", msg.lower())
 
-    def test_check_stale_sends_telegram_when_stale(self):
+    def test_check_stale_sends_telegram_and_fails_visibly_when_stale(self):
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = os.path.join(tmp, "servers_meta.json")
             with open(meta_path, "w", encoding="utf-8") as f:
                 json.dump({"last_updated_unix": 100, "total_servers": 10}, f)
 
             resp = mock.Mock(status_code=200)
+            out = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123", "GITHUB_ACTIONS": "true"},
+                clear=False,
+            ), mock.patch.object(notify_telegram.requests, "post", return_value=resp) as post, \
+               redirect_stdout(out):
+                rc = notify_telegram.main(["check-stale", meta_path, "--max-age-hours", "6"])
+            self.assertEqual(rc, 2)
+            self.assertIn("::error::", out.getvalue())
+            post.assert_called_once()
+
+    def test_check_stale_returns_zero_without_alert_when_fresh(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_path = os.path.join(tmp, "servers_meta.json")
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump({"last_updated_unix": int(_time.time()) - 60, "total_servers": 50}, f)
+
             with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}, clear=False), \
-                 mock.patch.object(notify_telegram.requests, "post", return_value=resp) as post:
+                 mock.patch.object(notify_telegram.requests, "post") as post:
                 rc = notify_telegram.main(["check-stale", meta_path, "--max-age-hours", "6"])
             self.assertEqual(rc, 0)
-            post.assert_called_once()
+            post.assert_not_called()
 
 
 if __name__ == "__main__":
