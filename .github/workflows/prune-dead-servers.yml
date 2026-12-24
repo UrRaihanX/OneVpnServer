@@ -1,0 +1,138 @@
+name: Prune Dead Servers
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-onevpn-servers
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Export current data branch snapshot
+        run: |
+          mkdir -p current_data
+          git fetch origin data --depth=1
+          git archive FETCH_HEAD | tar -x -C current_data
+
+      - name: Probe published servers and prune dead ones
+        id: prune_step
+        continue-on-error: true
+        run: python3 prune_dead_servers.py current_data dist
+
+      - name: Auto-heal when live servers drop below threshold
+        if: steps.prune_step.outputs.needs_full_refresh == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REMOVED: ${{ steps.prune_step.outputs.removed_count }}
+          REMAINING: ${{ steps.prune_step.outputs.remaining_count }}
+        run: |
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/update.yml/dispatches" \
+            -d '{"ref":"main"}' || true
+          python3 notify_telegram.py alert \
+            --title "Auto-Heal Triggered (Low Live Servers)" \
+            --message "Live servers dropped to ${REMAINING} (${REMOVED} down). Existing data preserved; triggered full update.yml refresh."
+          exit 1
+
+      - name: Sign pruned manifests (Ed25519)
+        if: steps.prune_step.outputs.needs_publish == 'true'
+        env:
+          MANIFEST_SIGNING_PRIVATE_KEY: ${{ secrets.MANIFEST_SIGNING_PRIVATE_KEY }}
+        run: python3 sign_manifest.py dist
+
+      - name: Publish pruned data branch
+        if: steps.prune_step.outputs.needs_publish == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REMOVED: ${{ steps.prune_step.outputs.removed_count }}
+          REMAINING: ${{ steps.prune_step.outputs.remaining_count }}
+        run: |
+          cd dist
+          git init -b data
+          git config user.name "OneVPN Bot"
+          git config user.email "bot@onevpn.local"
+          git add servers_meta.json servers.json servers_meta.json.sig servers.json.sig configs/
+          if [ -f history.json ]; then git add history.json; fi
+          git commit -m "Auto-prune ${REMOVED} dead server(s) (${REMAINING} live)"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            git push --force origin data
+
+      - name: Purge jsDelivr CDN cache for pruned manifests
+        if: steps.prune_step.outputs.needs_publish == 'true'
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json.sig" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json.sig" || true
+
+      - name: Sync README dashboard on main after prune
+        if: steps.prune_step.outputs.needs_publish == 'true' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 update_readme_dashboard.py dist/servers_meta.json README.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "chore: sync README dashboard after dead-server prune"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            git pull --rebase origin main
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            git push origin HEAD:main
+
+      - name: Alert Telegram on large server drop
+        if: steps.prune_step.outputs.needs_publish == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REMOVED: ${{ steps.prune_step.outputs.removed_count }}
+          REMAINING: ${{ steps.prune_step.outputs.remaining_count }}
+        run: |
+          if [ "${REMOVED}" -ge 10 ]; then
+            python3 notify_telegram.py alert \
+              --title "Dead Servers Auto-Pruned" \
+              --message "Removed ${REMOVED} unreachable server(s). ${REMAINING} live server(s) remain."
+          fi
