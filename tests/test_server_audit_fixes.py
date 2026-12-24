@@ -330,13 +330,16 @@ class TimeBoundedE2ETests(unittest.TestCase):
         servers = [self._server("riseup", "udp", i) for i in range(8)]
         with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
              mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_WORKERS", 1), \
              mock.patch.object(fetch_servers, "E2E_TIME_BUDGET_SECONDS", 240.0), \
              mock.patch.object(fetch_servers, "E2E_SHARED_INFRA_TARGET_PASSES", 3), \
              mock.patch.object(fetch_servers, "E2E_SHARED_INFRA_MAX_ATTEMPTS", 4), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
              mock.patch.object(fetch_servers, "run_openvpn_end_to_end", return_value=(True, "verified")) as attempt:
             result = fetch_servers.run_end_to_end_checks(servers)
         self.assertEqual(attempt.call_count, 3)
-        self.assertEqual(len(result), 8)
+        self.assertEqual(len(result), 3)
+        self.assertTrue(all(s.get("e2e_verified") for s in result))
 
     def test_e2e_stops_when_group_time_budget_is_exhausted(self):
         servers = [self._server("VPNGate", "tcp", i) for i in range(6)]
@@ -354,14 +357,48 @@ class TimeBoundedE2ETests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
              mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_WORKERS", 1), \
              mock.patch.object(fetch_servers, "E2E_TIME_BUDGET_SECONDS", 10.0), \
              mock.patch.object(fetch_servers, "E2E_MAX_TESTS_PER_GROUP", 12), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
              mock.patch.object(fetch_servers.time, "monotonic", side_effect=fake_monotonic), \
              mock.patch.object(fetch_servers, "run_openvpn_end_to_end", side_effect=fake_e2e) as attempt:
             result = fetch_servers.run_end_to_end_checks(servers)
         self.assertEqual(attempt.call_count, 2)
-        self.assertEqual(len(result), 5)
-        self.assertNotIn("198.51.100.11", {s["ip"] for s in result})
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["ip"], "198.51.100.10")
+        self.assertTrue(result[0]["e2e_verified"])
+
+    def test_parallel_e2e_assigns_isolated_slots_and_verifies_all_servers(self):
+        servers = [
+            self._server("VPNGate", "tcp", i) for i in range(6)
+        ] + [
+            self._server("riseup", "udp", 10 + i) for i in range(4)
+        ]
+        seen_slots = set()
+        slot_lock = fetch_servers.threading.Lock()
+
+        def fake_parallel_e2e(item):
+            slot = getattr(fetch_servers._E2E_THREAD_LOCAL, "slot_id", None)
+            with slot_lock:
+                seen_slots.add(slot)
+            return True, f"verified on slot {slot}"
+
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_WORKERS", 4), \
+             mock.patch.object(fetch_servers, "E2E_MAX_TESTS_PER_GROUP", 0), \
+             mock.patch.object(fetch_servers, "E2E_SHARED_INFRA_MAX_ATTEMPTS", 0), \
+             mock.patch.object(fetch_servers, "E2E_SHARED_INFRA_TARGET_PASSES", 0), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
+             mock.patch.object(fetch_servers, "run_openvpn_end_to_end", side_effect=fake_parallel_e2e) as attempt:
+            result = fetch_servers.run_end_to_end_checks(servers)
+
+        self.assertEqual(attempt.call_count, 10)
+        self.assertEqual(len(result), 10)
+        self.assertTrue(all(s.get("e2e_verified") is True for s in result))
+        self.assertTrue(seen_slots.issubset({0, 1, 2, 3}))
+        self.assertNotIn(None, seen_slots)
 
 
 if __name__ == "__main__":

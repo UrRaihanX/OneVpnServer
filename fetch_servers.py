@@ -8,6 +8,7 @@ import socket
 import base64
 import hashlib
 import ssl
+import queue
 import threading
 import subprocess
 import tempfile
@@ -24,10 +25,14 @@ HEALTH_CHECK_TIMEOUT = float(os.environ.get("HEALTH_CHECK_TIMEOUT", "2.0"))
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "30"))
 MIN_SERVERS_THRESHOLD = int(os.environ.get("MIN_SERVERS_THRESHOLD", "5"))
 MAX_PING_MS = int(os.environ.get("MAX_PING_MS", "800"))
-E2E_TIME_BUDGET_SECONDS = float(os.environ.get("E2E_TIME_BUDGET_SECONDS", "240"))
-E2E_MAX_TESTS_PER_GROUP = int(os.environ.get("E2E_MAX_TESTS_PER_GROUP", "12"))
-E2E_SHARED_INFRA_TARGET_PASSES = int(os.environ.get("E2E_SHARED_INFRA_TARGET_PASSES", "3"))
-E2E_SHARED_INFRA_MAX_ATTEMPTS = int(os.environ.get("E2E_SHARED_INFRA_MAX_ATTEMPTS", "4"))
+E2E_MAX_WORKERS = int(os.environ.get("E2E_MAX_WORKERS", "8"))
+E2E_TIME_BUDGET_SECONDS = float(os.environ.get("E2E_TIME_BUDGET_SECONDS", "360"))
+E2E_HANDSHAKE_TIMEOUT_SECONDS = float(os.environ.get("E2E_HANDSHAKE_TIMEOUT_SECONDS", "22"))
+E2E_MAX_TESTS_PER_GROUP = int(os.environ.get("E2E_MAX_TESTS_PER_GROUP", "0"))
+E2E_SHARED_INFRA_TARGET_PASSES = int(os.environ.get("E2E_SHARED_INFRA_TARGET_PASSES", "0"))
+E2E_SHARED_INFRA_MAX_ATTEMPTS = int(os.environ.get("E2E_SHARED_INFRA_MAX_ATTEMPTS", "0"))
+E2E_REQUIRE_VERIFIED = os.environ.get("E2E_REQUIRE_VERIFIED", "1").strip().lower() not in {"0", "false", "no"}
+_E2E_THREAD_LOCAL = threading.local()
 HISTORY_INPUT_PATH = os.environ.get("HISTORY_INPUT_PATH", "")
 HISTORY_MAX_RUNS = int(os.environ.get("HISTORY_MAX_RUNS", "48"))
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "dist")
@@ -1144,21 +1149,30 @@ def run_openvpn_end_to_end(item: dict):
         process = None
         route_ip = None
         route_added = False
+        rule_added = False
+        slot_id = getattr(_E2E_THREAD_LOCAL, "slot_id", None)
+        isolated_tun = f"tunovpn{slot_id}" if slot_id is not None else None
+        table_id = str(120 + int(slot_id)) if slot_id is not None else None
+        rule_pref = str(1000 + int(slot_id)) if slot_id is not None else None
         try:
+            ovpn_cmd = [
+                "sudo", "openvpn", "--config", config_path,
+                "--route-nopull", "--script-security", "0",
+                "--connect-retry-max", "1", "--connect-timeout", "10",
+                "--verb", "3", "--log", log_path, "--writepid", pid_path,
+            ]
+            if isolated_tun:
+                ovpn_cmd.extend(["--dev", isolated_tun, "--dev-type", "tun"])
             process = subprocess.Popen(
-                [
-                    "sudo", "openvpn", "--config", config_path,
-                    "--route-nopull", "--script-security", "0",
-                    "--connect-retry-max", "1", "--connect-timeout", "12",
-                    "--verb", "3", "--log", log_path, "--writepid", pid_path,
-                ],
+                ovpn_cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=safe_env,
                 start_new_session=True,
             )
 
-            deadline = time.monotonic() + 28
+            handshake_timeout = max(10.0, float(E2E_HANDSHAKE_TIMEOUT_SECONDS))
+            deadline = time.monotonic() + handshake_timeout
             connected = False
             while time.monotonic() < deadline:
                 if os.path.exists(log_path):
@@ -1178,39 +1192,74 @@ def run_openvpn_end_to_end(item: dict):
                         return False, "OpenVPN failed: " + (log_tail[-700:] or "unknown handshake/authentication error")
                 if process.poll() is not None:
                     break
-                time.sleep(0.5)
+                time.sleep(0.3)
 
             if not connected:
-                return False, "OpenVPN tunnel did not initialize within 28 seconds"
+                return False, f"OpenVPN tunnel did not initialize within {int(handshake_timeout)} seconds"
 
-            links = subprocess.run(
-                ["ip", "-o", "link", "show"],
-                capture_output=True, text=True, timeout=5,
-            )
-            match = re.search(r"\d+:\s+(tun\d+):", links.stdout)
-            if not match:
-                return False, "OpenVPN connected but no TUN interface was found"
-            tun_device = match.group(1)
+            if isolated_tun:
+                links = subprocess.run(
+                    ["ip", "-o", "link", "show", "dev", isolated_tun],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if links.returncode != 0 or isolated_tun not in links.stdout:
+                    return False, f"OpenVPN connected but isolated TUN interface {isolated_tun} was not found"
+                tun_device = isolated_tun
+            else:
+                links = subprocess.run(
+                    ["ip", "-o", "link", "show"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                match = re.search(r"\d+:\s+(tun\d+):", links.stdout)
+                if not match:
+                    return False, "OpenVPN connected but no TUN interface was found"
+                tun_device = match.group(1)
 
-            try:
-                route_ip = socket.gethostbyname("api.ipify.org")
-            except OSError as exc:
-                return False, f"could not resolve api.ipify.org: {exc}"
-            route_result = subprocess.run(
-                ["sudo", "ip", "route", "add", f"{route_ip}/32", "dev", tun_device],
-                capture_output=True, text=True, timeout=5,
-            )
-            if route_result.returncode != 0:
-                return False, "tunnel came up but an isolated egress route could not be added"
-            route_added = True
+            route_ip = getattr(_E2E_THREAD_LOCAL, "egress_ip", None)
+            if not route_ip:
+                try:
+                    route_ip = socket.gethostbyname("api.ipify.org")
+                except OSError as exc:
+                    return False, f"could not resolve api.ipify.org: {exc}"
 
-            # Pin curl to the exact address routed above. Without --resolve,
-            # curl performs a second DNS lookup which may return a different
-            # address (for example, behind a CDN) that has no tunnel route.
-            route_check = subprocess.run(
-                ["ip", "-4", "route", "get", route_ip],
-                capture_output=True, text=True, timeout=5,
-            )
+            if isolated_tun and table_id and rule_pref:
+                route_result = subprocess.run(
+                    ["sudo", "ip", "route", "replace", f"{route_ip}/32", "dev", tun_device, "table", table_id],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if route_result.returncode != 0:
+                    return False, "tunnel came up but isolated table route could not be added"
+                route_added = True
+
+                rule_result = subprocess.run(
+                    ["sudo", "ip", "rule", "add", "oif", tun_device, "table", table_id, "pref", rule_pref],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if rule_result.returncode != 0:
+                    return False, "tunnel came up but isolated oif policy rule could not be added"
+                rule_added = True
+
+                route_check = subprocess.run(
+                    ["ip", "-4", "route", "get", route_ip, "oif", tun_device],
+                    capture_output=True, text=True, timeout=5,
+                )
+            else:
+                route_result = subprocess.run(
+                    ["sudo", "ip", "route", "add", f"{route_ip}/32", "dev", tun_device],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if route_result.returncode != 0:
+                    return False, "tunnel came up but an isolated egress route could not be added"
+                route_added = True
+
+                # Pin curl to the exact address routed above. Without --resolve,
+                # curl performs a second DNS lookup which may return a different
+                # address (for example, behind a CDN) that has no tunnel route.
+                route_check = subprocess.run(
+                    ["ip", "-4", "route", "get", route_ip],
+                    capture_output=True, text=True, timeout=5,
+                )
+
             if route_check.returncode != 0 or not re.search(
                 rf"\bdev\s+{re.escape(tun_device)}\b", route_check.stdout
             ):
@@ -1220,13 +1269,18 @@ def run_openvpn_end_to_end(item: dict):
                     + (f" ({route_detail[:180]})" if route_detail else "")
                 )
 
+            curl_cmd = (
+                ["sudo", "curl", "-4", "--interface", tun_device]
+                if isolated_tun
+                else ["curl", "-4"]
+            ) + [
+                "--resolve", f"api.ipify.org:443:{route_ip}",
+                "--noproxy", "*", "--fail", "--silent", "--show-error",
+                "--connect-timeout", "8", "--max-time", "12",
+                "https://api.ipify.org",
+            ]
             egress = subprocess.run(
-                [
-                    "curl", "-4", "--resolve", f"api.ipify.org:443:{route_ip}",
-                    "--noproxy", "*", "--fail", "--silent", "--show-error",
-                    "--connect-timeout", "8", "--max-time", "12",
-                    "https://api.ipify.org",
-                ],
+                curl_cmd,
                 capture_output=True, text=True, timeout=15, env=safe_env,
             )
             if egress.returncode != 0:
@@ -1245,7 +1299,24 @@ def run_openvpn_end_to_end(item: dict):
         except Exception as exc:
             return False, f"end-to-end test error: {exc}"
         finally:
-            if route_added and route_ip:
+            if isolated_tun and table_id and rule_pref:
+                if rule_added:
+                    try:
+                        subprocess.run(
+                            ["sudo", "ip", "rule", "del", "oif", isolated_tun, "table", table_id, "pref", rule_pref],
+                            capture_output=True, timeout=5,
+                        )
+                    except Exception:
+                        pass
+                if route_added:
+                    try:
+                        subprocess.run(
+                            ["sudo", "ip", "route", "flush", "table", table_id],
+                            capture_output=True, timeout=5,
+                        )
+                    except Exception:
+                        pass
+            elif route_added and route_ip:
                 try:
                     subprocess.run(
                         ["sudo", "ip", "route", "del", f"{route_ip}/32"],
@@ -1292,7 +1363,7 @@ SHARED_INFRA_SOURCES = frozenset({"riseup"})
 
 
 def run_end_to_end_checks(healthy_servers: list):
-    """Run time-bounded E2E checks across each publishable source/protocol group."""
+    """Run parallel time-bounded E2E checks across all publishable source/protocol groups."""
     if os.environ.get("RUN_E2E_TESTS", "1").strip().lower() in {"0", "false", "no"}:
         print("VPN E2E checks disabled by RUN_E2E_TESTS.")
         return healthy_servers
@@ -1309,66 +1380,122 @@ def run_end_to_end_checks(healthy_servers: list):
             grouped.setdefault(key, []).append(server)
 
     groups = sorted(grouped.items())
-    overall_deadline = time.monotonic() + max(0.0, E2E_TIME_BUDGET_SECONDS)
-    passed_groups = checked_groups = 0
-    total_server_passes = total_server_attempts = 0
-    failed_ids, failed_groups = set(), set()
+    overall_start = time.monotonic()
+    overall_deadline = overall_start + max(0.0, E2E_TIME_BUDGET_SECONDS)
+    workers = max(1, int(E2E_MAX_WORKERS))
 
-    for idx, ((source, proto), candidates) in enumerate(groups):
-        # Verify TLS-keyed candidates first since unauthenticated probes only check TCP reachability.
-        candidates = sorted(
+    # Build per-group ordered candidate queues (TLS-keyed + lowest ping first).
+    group_queues = {}
+    group_targets = {}
+    group_stats = {}
+    for (source, proto), candidates in groups:
+        ordered = sorted(
             candidates,
             key=lambda x: (0 if x.get("_has_tls_key") else 1, x.get("ping_ms", float("inf"))),
         )
-        checked_groups += 1
-        remaining_groups = len(groups) - idx
-        remaining_budget = max(0.0, overall_deadline - time.monotonic())
-        group_start = time.monotonic()
-        group_deadline = group_start + (remaining_budget / remaining_groups)
-
         is_shared_infra = source in SHARED_INFRA_SOURCES
-        max_attempts = max(1, E2E_SHARED_INFRA_MAX_ATTEMPTS if is_shared_infra else E2E_MAX_TESTS_PER_GROUP)
-        target_passes = max(1, E2E_SHARED_INFRA_TARGET_PASSES) if is_shared_infra else None
+        max_attempts = E2E_SHARED_INFRA_MAX_ATTEMPTS if is_shared_infra else E2E_MAX_TESTS_PER_GROUP
+        if max_attempts > 0:
+            ordered = ordered[:max_attempts]
+        target_passes = E2E_SHARED_INFRA_TARGET_PASSES if (is_shared_infra and E2E_SHARED_INFRA_TARGET_PASSES > 0) else None
+        group_queues[(source, proto)] = ordered
+        group_targets[(source, proto)] = target_passes
+        group_stats[(source, proto)] = {"passes": 0, "attempts": 0, "reasons": []}
 
-        attempted = candidates[:max_attempts]
-        group_passes = 0
-        group_attempts = 0
-        reasons = []
+    # Interleave candidates round-robin across groups so every source/protocol gets fair E2E coverage.
+    interleaved = []
+    max_len = max((len(q) for q in group_queues.values()), default=0)
+    for pos in range(max_len):
+        for key in sorted(group_queues.keys()):
+            q = group_queues[key]
+            if pos < len(q):
+                interleaved.append((key, q[pos]))
 
-        for server in attempted:
-            if group_attempts > 0 and time.monotonic() >= group_deadline:
-                print(
-                    f"{source.upper()} E2E BUDGET REACHED ({proto.upper()}): "
-                    f"stopping after {group_attempts} attempt(s) ({group_passes} passed)."
-                )
-                break
-            group_attempts += 1
-            total_server_attempts += 1
+    # Resolve egress check IP once so parallel workers do not hammer DNS.
+    shared_egress_ip = None
+    try:
+        shared_egress_ip = socket.gethostbyname("api.ipify.org")
+    except OSError:
+        shared_egress_ip = None
+
+    failed_ids = set()
+    state_lock = threading.Lock()
+    slot_pool = queue.Queue()
+    for slot_idx in range(workers):
+        slot_pool.put(slot_idx)
+
+    def _run_one(group_key, server):
+        source, proto = group_key
+        with state_lock:
+            stats = group_stats[group_key]
+            target = group_targets[group_key]
+            if target is not None and stats["passes"] >= target:
+                return
+            if stats["attempts"] > 0 and time.monotonic() >= overall_deadline:
+                return
+
+        slot_id = slot_pool.get()
+        try:
+            with state_lock:
+                stats = group_stats[group_key]
+                target = group_targets[group_key]
+                if target is not None and stats["passes"] >= target:
+                    return
+                if stats["attempts"] > 0 and time.monotonic() >= overall_deadline:
+                    return
+                stats["attempts"] += 1
+
+            _E2E_THREAD_LOCAL.slot_id = slot_id if workers > 1 else None
+            _E2E_THREAD_LOCAL.egress_ip = shared_egress_ip
             ok, detail = run_openvpn_end_to_end(server)
-            print(f"{source.upper()} E2E {'PASS' if ok else 'ATTEMPT FAILED'}: {proto.upper()} "
-                  f"{server['ip']}:{server['port']} - {detail}")
-            if ok:
-                server["e2e_verified"] = True
-                server["last_verified_unix"] = int(time.time())
-                group_passes += 1
-                total_server_passes += 1
-                if target_passes is not None and group_passes >= target_passes:
-                    break
-            else:
-                failed_ids.add(server.get("id"))
-                reasons.append(f"{server['ip']}:{server['port']}: {detail}")
+            print(
+                f"{source.upper()} E2E {'PASS' if ok else 'ATTEMPT FAILED'}: {proto.upper()} "
+                f"{server['ip']}:{server['port']} - {detail}"
+            )
+            with state_lock:
+                if ok:
+                    server["e2e_verified"] = True
+                    server["last_verified_unix"] = int(time.time())
+                    group_stats[group_key]["passes"] += 1
+                else:
+                    failed_ids.add(server.get("id"))
+                    group_stats[group_key]["reasons"].append(f"{server['ip']}:{server['port']}: {detail}")
+        finally:
+            _E2E_THREAD_LOCAL.slot_id = None
+            _E2E_THREAD_LOCAL.egress_ip = None
+            slot_pool.put(slot_id)
 
-        elapsed = time.monotonic() - group_start
-        if group_passes > 0:
+    if workers == 1:
+        for group_key, server in interleaved:
+            _run_one(group_key, server)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_run_one, group_key, server) for group_key, server in interleaved]
+            for fut in futures:
+                fut.result()
+
+    elapsed = time.monotonic() - overall_start
+    passed_groups = 0
+    checked_groups = len(groups)
+    total_server_passes = 0
+    total_server_attempts = 0
+    failed_groups = set()
+    for (source, proto), _ in groups:
+        stats = group_stats[(source, proto)]
+        total_server_passes += stats["passes"]
+        total_server_attempts += stats["attempts"]
+        if stats["passes"] > 0:
             passed_groups += 1
             print(
                 f"{source.upper()} E2E GROUP PASS ({proto.upper()}): "
-                f"{group_passes}/{group_attempts} candidate(s) passed in {elapsed:.1f}s."
+                f"{stats['passes']}/{stats['attempts']} candidate(s) passed."
             )
         else:
             failed_groups.add((source, proto))
-            print(f"{source.upper()} E2E GROUP EXCLUDED: {proto.upper()} all {group_attempts} "
-                  f"attempted candidate(s) failed. Reason: {'; '.join(reasons) or 'no candidates'}")
+            print(
+                f"{source.upper()} E2E GROUP EXCLUDED: {proto.upper()} all {stats['attempts']} "
+                f"attempted candidate(s) failed. Reason: {'; '.join(stats['reasons'][:4]) or 'no candidates'}"
+            )
 
     expected = {"vpngate": "VPNGate", "riseup": "RiseupVPN"}
     for source, label in expected.items():
@@ -1376,16 +1503,30 @@ def run_end_to_end_checks(healthy_servers: list):
             if (source, proto) not in grouped:
                 print(f"{label} E2E {proto.upper()}: NOT AVAILABLE (no health-checked profile)")
     print(
-        f"VPN E2E summary: {passed_groups}/{checked_groups} available provider/protocol checks passed "
-        f"({total_server_passes}/{total_server_attempts} individual server checks passed)."
+        f"VPN E2E summary ({workers} worker(s), {elapsed:.1f}s): {passed_groups}/{checked_groups} "
+        f"available provider/protocol checks passed ({total_server_passes}/{total_server_attempts} "
+        f"individual server checks passed)."
     )
     before = len(healthy_servers)
-    healthy_servers = [server for server in healthy_servers
-        if (str(server.get("source", "")).lower(), server.get("protocol")) not in failed_groups
-        and server.get("id") not in failed_ids]
+    if E2E_REQUIRE_VERIFIED:
+        healthy_servers = [
+            server for server in healthy_servers
+            if server.get("e2e_verified") is True
+            and (str(server.get("source", "")).lower(), server.get("protocol")) not in failed_groups
+            and server.get("id") not in failed_ids
+        ]
+    else:
+        healthy_servers = [
+            server for server in healthy_servers
+            if (str(server.get("source", "")).lower(), server.get("protocol")) not in failed_groups
+            and server.get("id") not in failed_ids
+        ]
     if before != len(healthy_servers):
-        print(f"Excluded {before - len(healthy_servers)} profile(s), including every member of "
-              f"{len(failed_groups)} source/protocol group(s) that failed E2E.")
+        mode = "unverified/failed" if E2E_REQUIRE_VERIFIED else "failed"
+        print(
+            f"Excluded {before - len(healthy_servers)} {mode} profile(s), including every member of "
+            f"{len(failed_groups)} source/protocol group(s) that failed E2E."
+        )
     return healthy_servers
 
 
