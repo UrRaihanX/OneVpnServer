@@ -130,6 +130,9 @@ export function formatStatusReport(meta, updateRuns, pruneRuns, nowMs = Date.now
   const ageMin = updatedUnix > 0 ? Math.max(0, Math.round((nowMs / 1000 - updatedUnix) / 60)) : -1;
   const ageStr = ageMin >= 0 ? `${ageMin} min ago` : "unknown";
 
+  const prunedUnix = Number(meta.last_pruned_unix || 0);
+  const prunedAgeStr = prunedUnix > 0 ? `${Math.max(0, Math.round((nowMs / 1000 - prunedUnix) / 60))} min ago` : null;
+
   const latestUpdate = updateRuns && updateRuns[0]
     ? `${updateRuns[0].status}/${updateRuns[0].conclusion || "running"}`
     : "unknown";
@@ -137,16 +140,22 @@ export function formatStatusReport(meta, updateRuns, pruneRuns, nowMs = Date.now
     ? `${pruneRuns[0].status}/${pruneRuns[0].conclusion || "running"}`
     : "none yet";
 
-  return [
+  const lines = [
     "OneVPN Live Server Status",
     `Total Live Servers: ${total} (${countries} countries)`,
     `Sources: VPNGate=${vpngate}, RiseupVPN=${riseup}`,
     `Protocols: TCP=${tcp}, UDP=${udp}`,
     `E2E Verified: ${verified}/${total}`,
     `Data Age: ${ageStr}`,
+  ];
+  if (prunedAgeStr) {
+    lines.push(`Last Pruned: ${prunedAgeStr}`);
+  }
+  lines.push(
     `Last Full Update: ${latestUpdate}`,
     `Last Live Prune: ${latestPrune}`,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 export function formatTopServers(meta, limit = 10) {
@@ -284,7 +293,7 @@ export async function handleTelegramCommand(commandText, env, fetchImpl = fetch)
   return "Unknown command. Send /help to see available commands.";
 }
 
-export async function handleScheduledEvent(cron, env, fetchImpl = fetch) {
+export async function handleScheduledEvent(cron, env, fetchImpl = fetch, nowMs = Date.now()) {
   logInfo("cron_triggered", { cron });
 
   if (cron === "*/30 * * * *") {
@@ -296,8 +305,14 @@ export async function handleScheduledEvent(cron, env, fetchImpl = fetch) {
     return { cron, action: "dispatch_update", ...res };
   }
 
+  // Avoid racing with the */30 full-update trigger on :00 and :30 ticks.
+  if (new Date(nowMs).getUTCMinutes() % 30 === 0) {
+    logInfo("cron_prune_skipped_overlap", { cron });
+    return { cron, action: "skipped_overlap_with_update" };
+  }
+
   // 5-minute tick: run auto-heal check first, then fast dead-server prune if idle.
-  const heal = await runAutoHealCheck(env, Date.now(), fetchImpl);
+  const heal = await runAutoHealCheck(env, nowMs, fetchImpl);
   logInfo("cron_auto_heal_checked", { action: heal.action });
   if (heal.action !== "healthy") {
     return { cron, action: heal.action, detail: heal.detail };
