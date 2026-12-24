@@ -364,5 +364,51 @@ class TimeBoundedE2ETests(unittest.TestCase):
         self.assertNotIn("198.51.100.11", {s["ip"] for s in result})
 
 
+class NodeCollectorIntegrationTests(unittest.TestCase):
+    def test_missing_node_candidates_file_returns_empty_list(self):
+        with mock.patch.dict(os.environ, {"NODE_CANDIDATES_FILE": "/nonexistent/node_candidates.json"}, clear=False):
+            self.assertEqual(fetch_servers.fetch_node_candidates(), [])
+
+    def test_fetch_node_candidates_gates_publishability_on_explicit_authorization(self):
+        payload = [
+            {
+                "ovpn_text": "client\ndev tun\nproto udp\nremote 93.184.216.34 1194\n",
+                "country": "Germany",
+                "country_code": "DE",
+                "source": "PublicVPNList",
+            },
+            {
+                "ovpn_text": "client\ndev tun\nproto tcp\nremote 93.184.216.35 443\n",
+                "country": "France",
+                "country_code": "FR",
+                "source": "IPSpeed",
+            },
+            {
+                "ovpn_text": "client\ndev tap\nremote 93.184.216.36 1194\n",
+                "source": "IPSpeed",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "node_candidates.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "NODE_CANDIDATES_FILE": path,
+                    "PUBLICVPNLIST_MIRROR_AUTHORIZED": "true",
+                    "IPSPEED_MIRROR_AUTHORIZED": "false",
+                },
+                clear=False,
+            ):
+                loaded = fetch_servers.fetch_node_candidates()
+
+            self.assertEqual(len(loaded), 2)  # TAP rejected
+            by_source = {item["source"]: item for item in loaded}
+            self.assertTrue(by_source["PublicVPNList"]["publishable"])
+            self.assertFalse(by_source["IPSpeed"]["publishable"])
+
+
 if __name__ == "__main__":
     unittest.main()

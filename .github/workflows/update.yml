@@ -28,6 +28,30 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Node dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run Node collector tests
+        run: npm test
+
+      - name: Collect profiles with Axios and Cheerio
+        env:
+          NODE_CANDIDATES_FILE: node_candidates.json
+          MAX_IPSPEED_PROFILES: '6'
+          PUBLICVPNLIST_API_URL: ${{ secrets.PUBLICVPNLIST_API_URL }}
+          PUBLICVPNLIST_API_KEY: ${{ secrets.PUBLICVPNLIST_API_KEY }}
+          PUBLICVPNLIST_MIRROR_AUTHORIZED: ${{ vars.PUBLICVPNLIST_MIRROR_AUTHORIZED }}
+          HUNTVPN_FEED_URL: ${{ secrets.HUNTVPN_FEED_URL }}
+          HUNTVPN_FEED_TOKEN: ${{ secrets.HUNTVPN_FEED_TOKEN }}
+          HUNTVPN_MIRROR_AUTHORIZED: ${{ vars.HUNTVPN_MIRROR_AUTHORIZED }}
+        run: npm run collect
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -58,6 +82,9 @@ jobs:
           OUTPUT_DIR: dist
           DATA_BRANCH: data
           HISTORY_INPUT_PATH: prev_history.json
+          NODE_CANDIDATES_FILE: node_candidates.json
+          PUBLICVPNLIST_MIRROR_AUTHORIZED: ${{ vars.PUBLICVPNLIST_MIRROR_AUTHORIZED }}
+          HUNTVPN_MIRROR_AUTHORIZED: ${{ vars.HUNTVPN_MIRROR_AUTHORIZED }}
         run: python fetch_servers.py
 
       - name: Check generated bundle

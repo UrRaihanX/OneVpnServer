@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 dist/
 .venv/
+node_modules/
+node_candidates.json
+prev_history.json
