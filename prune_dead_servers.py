@@ -142,12 +142,12 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             shutil.copy2(src_cfg, dst_cfg)
 
         new_meta = dict(meta_payload)
-        new_meta["last_updated_unix"] = now
+        new_meta["last_pruned_unix"] = now
         new_meta["total_servers"] = len(kept_meta)
         new_meta["servers"] = kept_meta
 
         new_full = dict(full_payload)
-        new_full["last_updated_unix"] = now
+        new_full["last_pruned_unix"] = now
         new_full["total_servers"] = len(kept_full)
         new_full["servers"] = kept_full
 

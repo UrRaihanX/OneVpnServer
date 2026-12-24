@@ -76,7 +76,8 @@ class PruneDeadServersTests(unittest.TestCase):
                 meta = json.load(f)
             self.assertEqual(meta["total_servers"], 5)
             self.assertEqual(len(meta["servers"]), 5)
-            self.assertEqual(meta["last_updated_unix"], 2000)
+            self.assertEqual(meta["last_updated_unix"], 1000)
+            self.assertEqual(meta["last_pruned_unix"], 2000)
             self.assertTrue(os.path.isfile(os.path.join(out_dir, "history.json")))
             self.assertFalse(os.path.exists(os.path.join(out_dir, "configs/198_51_100_11_1194_udp.ovpn")))
 
@@ -91,6 +92,13 @@ class PruneDeadServersTests(unittest.TestCase):
             self.assertTrue(summary["needs_full_refresh"])
             self.assertEqual(summary["remaining_count"], 0)
             self.assertFalse(os.path.exists(out_dir))
+
+    def test_prune_workflow_fails_closed_on_unexpected_error(self):
+        wf_path = os.path.join(os.path.dirname(__file__), "..", ".github", "workflows", "prune-dead-servers.yml")
+        with open(wf_path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("steps.prune_step.outcome == 'failure'", content)
+        self.assertIn("steps.prune_step.outputs.needs_full_refresh != 'true'", content)
 
 
 if __name__ == "__main__":
