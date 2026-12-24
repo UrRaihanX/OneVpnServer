@@ -739,8 +739,62 @@ def fetch_riseup():
 MAX_OVPN_BYTES = 256 * 1024
 
 
-# Third-party scraped GitHub .ovpn repositories were removed (H-05).
-# Only approved first-party sources (VPNGate and RiseupVPN) are collected and published.
+def get_approved_sources() -> set[str]:
+    """Return approved publishable source slugs (VPNGate/Riseup + explicitly authorized feeds)."""
+    approved = {"vpngate", "riseup"}
+    opt_in_flags = (
+        ("PUBLICVPNLIST_MIRROR_AUTHORIZED", "publicvpnlist"),
+        ("HUNTVPN_MIRROR_AUTHORIZED", "huntvpn"),
+        ("IPSPEED_MIRROR_AUTHORIZED", "ipspeed"),
+    )
+    for env_name, slug in opt_in_flags:
+        if os.environ.get(env_name, "").strip().lower() == "true":
+            approved.add(slug)
+    return approved
+
+
+def fetch_node_candidates():
+    """Load OpenVPN profiles collected by the Node.js Axios/Cheerio source collector."""
+    path = os.environ.get("NODE_CANDIDATES_FILE", "node_candidates.json")
+    if not path or not os.path.isfile(path):
+        print(f"Node.js collector: output not found ({path}); continuing without Node sources.")
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            candidates = json.load(handle)
+        if not isinstance(candidates, list):
+            print("Node.js collector: invalid JSON root (expected array).")
+            return []
+        approved = get_approved_sources()
+        valid = []
+        for item in candidates:
+            if not isinstance(item, dict):
+                continue
+            ovpn_text = item.get("ovpn_text")
+            source = str(item.get("source") or "").strip()
+            if not isinstance(ovpn_text, str) or not source:
+                continue
+            if len(ovpn_text.encode("utf-8", errors="ignore")) > MAX_OVPN_BYTES:
+                continue
+            if not re.search(r"(?im)^\s*remote\s+[^\s#;]+\s+\d+", ovpn_text):
+                continue
+            if not re.search(r"(?im)^\s*dev(?:-type)?\s+tun\d*\b", ovpn_text):
+                continue
+            valid.append({
+                "ovpn_text": ovpn_text,
+                "country": str(item.get("country") or "Unknown").strip() or "Unknown",
+                "country_code": normalize_country_code(str(item.get("country_code") or "XX")),
+                "source": source,
+                "username": str(item.get("username") or ""),
+                "password": str(item.get("password") or ""),
+                "publishable": source.lower() in approved,
+            })
+        print(f"Node.js collector: loaded {len(valid)} valid profile(s).")
+        return valid
+    except Exception as exc:
+        print(f"Could not read Node scraper output: {exc}")
+        return []
+
 
 def install_openvpn_client():
     """Install OpenVPN on an ephemeral CI runner if it is not already available."""
@@ -1617,11 +1671,12 @@ def process_server(item):
 
 def write_output_bundle(healthy_servers: list, output_dir: str, history_state: dict | None = None) -> None:
     """লাইটওয়েট servers_meta.json, আলাদা configs/*.ovpn এবং ব্যাকওয়ার্ড-কম্প্যাটিবল servers.json তৈরি করে।"""
-    # Fail closed before touching the existing output. Only VPNGate and RiseupVPN are approved.
+    # Fail closed before touching the existing output. Only approved sources may be published.
     healthy_servers = filter_max_ping_servers(healthy_servers)
+    approved_sources = get_approved_sources()
     for server in healthy_servers:
         source = str(server.get("source", "")).strip().lower()
-        if source not in {"vpngate", "riseup"}:
+        if source not in approved_sources:
             raise ValueError(
                 f"Refusing to publish non-approved/private source: {server.get('source', 'unknown')}"
             )
@@ -1716,6 +1771,7 @@ def main():
     source_fetchers = [
         ("VPNGate", fetch_vpngate),
         ("RiseupVPN", fetch_riseup),
+        ("NodeCollector", fetch_node_candidates),
     ]
     for source_name, fetcher in source_fetchers:
         try:
