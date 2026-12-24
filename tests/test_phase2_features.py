@@ -116,12 +116,24 @@ class CertExpiryAndVerifiedF4F5Tests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
              mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
              mock.patch.object(fetch_servers, "E2E_MAX_TESTS_PER_GROUP", 1), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", False), \
              mock.patch.object(fetch_servers, "run_openvpn_end_to_end", return_value=(True, "ok")):
             out = fetch_servers.run_end_to_end_checks([s1, s2])
         by_id = {x["id"]: x for x in out}
         self.assertTrue(by_id[s1["id"]]["e2e_verified"])
         self.assertGreater(by_id[s1["id"]]["last_verified_unix"], 1000)
         self.assertFalse(by_id[s2["id"]]["e2e_verified"])
+
+        s1_strict = {**s1, "e2e_verified": False, "last_verified_unix": 1000}
+        s2_strict = {**s2, "e2e_verified": False, "last_verified_unix": 1000}
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_TESTS_PER_GROUP", 1), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
+             mock.patch.object(fetch_servers, "run_openvpn_end_to_end", return_value=(True, "ok")):
+            strict_out = fetch_servers.run_end_to_end_checks([s1_strict, s2_strict])
+        self.assertEqual([x["id"] for x in strict_out], [s1_strict["id"]])
+        self.assertTrue(strict_out[0]["e2e_verified"])
 
 
 class ScoreAndUptimeHistoryF2Tests(unittest.TestCase):
