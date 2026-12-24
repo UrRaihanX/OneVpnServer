@@ -1,0 +1,33 @@
+{
+  "name": "onevpn-ops",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "triggers": {
+    "crons": [
+      "*/30 * * * *",
+      "*/5 * * * *"
+    ]
+  },
+  "vars": {
+    "GITHUB_REPOSITORY": "UrRaihanX/OneVpnServer",
+    "GITHUB_REF": "main",
+    "STALE_AUTO_HEAL_MINUTES": "45"
+  }
+  // Secrets (set via Cloudflare API / wrangler secret put):
+  // - GITHUB_PAT
+  // - TELEGRAM_BOT_TOKEN
+  // - TELEGRAM_CHAT_ID
+  // - TELEGRAM_WEBHOOK_SECRET
+}

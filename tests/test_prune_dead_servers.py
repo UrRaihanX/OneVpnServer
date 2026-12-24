@@ -1,0 +1,97 @@
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import prune_dead_servers
+
+
+class PruneDeadServersTests(unittest.TestCase):
+    def _make_snapshot(self, root: str, count: int = 6, expired_idx: int | None = None):
+        os.makedirs(os.path.join(root, "configs"), exist_ok=True)
+        meta_servers = []
+        full_servers = []
+        for i in range(count):
+            sid = f"198_51_100_{10 + i}_1194_udp"
+            cp = f"configs/{sid}.ovpn"
+            ovpn = f"client\ndev tun\nproto udp\nremote 198.51.100.{10 + i} 1194\n"
+            with open(os.path.join(root, cp), "w", encoding="utf-8") as f:
+                f.write(ovpn)
+            rec = {
+                "id": sid,
+                "ip": f"198.51.100.{10 + i}",
+                "port": 1194,
+                "protocol": "udp",
+                "country": "Japan",
+                "country_code": "JP",
+                "ping_ms": 20 + i,
+                "source": "VPNGate",
+                "config_path": cp,
+                "client_ping": {"protocol": "udp", "host": f"198.51.100.{10 + i}", "port": 1194, "has_tls_key": False},
+                "cert_not_after_unix": 500 if expired_idx == i else 9999999999,
+                "last_verified_unix": 1000,
+            }
+            meta_servers.append(rec)
+            full_servers.append({**rec, "ovpn_base64": "Y2xpZW50"})
+
+        with open(os.path.join(root, "servers_meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"app": "OneVPN", "last_updated_unix": 1000, "total_servers": count, "servers": meta_servers}, f)
+        with open(os.path.join(root, "servers.json"), "w", encoding="utf-8") as f:
+            json.dump({"app": "OneVPN", "last_updated_unix": 1000, "total_servers": count, "servers": full_servers}, f)
+        with open(os.path.join(root, "history.json"), "w", encoding="utf-8") as f:
+            json.dump({"max_window": 48, "servers": {}}, f)
+
+    def test_no_prune_when_all_servers_live(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=6)
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", return_value=(True, 30)):
+                summary = prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2000)
+            self.assertFalse(summary["needs_publish"])
+            self.assertFalse(summary["needs_full_refresh"])
+            self.assertEqual(summary["removed_count"], 0)
+            self.assertFalse(os.path.exists(out_dir))
+
+    def test_prunes_dead_and_expired_servers_immediately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=7, expired_idx=0)
+
+            def fake_health(ip, port, proto, has_tls_key=False):
+                if ip == "198.51.100.11":
+                    return False, None
+                return True, 25
+
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", side_effect=fake_health):
+                summary = prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2000)
+
+            self.assertTrue(summary["needs_publish"])
+            self.assertFalse(summary["needs_full_refresh"])
+            self.assertEqual(summary["removed_count"], 2)
+            self.assertEqual(summary["remaining_count"], 5)
+            with open(os.path.join(out_dir, "servers_meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual(meta["total_servers"], 5)
+            self.assertEqual(len(meta["servers"]), 5)
+            self.assertEqual(meta["last_updated_unix"], 2000)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "history.json")))
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "configs/198_51_100_11_1194_udp.ovpn")))
+
+    def test_triggers_full_refresh_and_preserves_data_below_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=6)
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", return_value=(False, None)):
+                summary = prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2000)
+            self.assertFalse(summary["needs_publish"])
+            self.assertTrue(summary["needs_full_refresh"])
+            self.assertEqual(summary["remaining_count"], 0)
+            self.assertFalse(os.path.exists(out_dir))
+
+
+if __name__ == "__main__":
+    unittest.main()
