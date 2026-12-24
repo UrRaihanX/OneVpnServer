@@ -62,6 +62,18 @@ jobs:
             --message "Live servers dropped to ${REMAINING} (${REMOVED} down). Existing data preserved; triggered full update.yml refresh."
           exit 1
 
+      - name: Fail if prune script errored unexpectedly
+        if: steps.prune_step.outcome == 'failure' && steps.prune_step.outputs.needs_full_refresh != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 notify_telegram.py alert \
+            --title "Prune Dead Servers Failed" \
+            --message "prune_dead_servers.py exited unexpectedly. Run: ${RUN_URL}"
+          exit 1
+
       - name: Sign pruned manifests (Ed25519)
         if: steps.prune_step.outputs.needs_publish == 'true'
         env:
