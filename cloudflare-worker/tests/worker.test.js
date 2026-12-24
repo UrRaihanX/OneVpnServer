@@ -108,9 +108,11 @@ test("runAutoHealCheck triggers update.yml and alerts Telegram when data is stal
 
 test("handleScheduledEvent dispatches update on */30 and prune on */5 when healthy", async () => {
   const dispatched = [];
+  const nonOverlapNowMs = Date.UTC(2026, 11, 24, 12, 5, 0);
+  const freshMeta = { ...SAMPLE_META, last_updated_unix: Math.floor(nonOverlapNowMs / 1000) - 300 };
   const fakeFetch = async (url) => {
     if (url.includes("raw.githubusercontent.com")) {
-      return new Response(JSON.stringify(SAMPLE_META), { status: 200 });
+      return new Response(JSON.stringify(freshMeta), { status: 200 });
     }
     if (url.includes("/runs")) {
       return new Response(JSON.stringify({ workflow_runs: [{ status: "completed", conclusion: "success" }] }), { status: 200 });
@@ -123,10 +125,16 @@ test("handleScheduledEvent dispatches update on */30 and prune on */5 when healt
   };
   const env = { GITHUB_PAT: "ghp_test", STALE_AUTO_HEAL_MINUTES: "45" };
 
-  const r30 = await handleScheduledEvent("*/30 * * * *", env, fakeFetch);
+  const r30 = await handleScheduledEvent("*/30 * * * *", env, fakeFetch, nonOverlapNowMs);
   assert.equal(r30.action, "dispatch_update");
-  const r5 = await handleScheduledEvent("*/5 * * * *", env, fakeFetch);
+  const r5 = await handleScheduledEvent("*/5 * * * *", env, fakeFetch, nonOverlapNowMs);
   assert.equal(r5.action, "dispatch_prune");
+  assert.equal(dispatched.length, 2);
+
+  // At :00 and :30, */5 should skip because */30 already dispatches update.yml.
+  const overlapNowMs = Date.UTC(2026, 11, 24, 12, 30, 0);
+  const rSkip = await handleScheduledEvent("*/5 * * * *", env, fakeFetch, overlapNowMs);
+  assert.equal(rSkip.action, "skipped_overlap_with_update");
   assert.equal(dispatched.length, 2);
 });
 
