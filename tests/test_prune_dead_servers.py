@@ -100,6 +100,82 @@ class PruneDeadServersTests(unittest.TestCase):
         self.assertIn("steps.prune_step.outcome == 'failure'", content)
         self.assertIn("steps.prune_step.outputs.needs_full_refresh != 'true'", content)
 
+    def test_prune_records_mid_interval_downtime_and_preserves_geo_cache(self):
+        import fetch_servers
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=6)
+            dead_sid = "198_51_100_11_1194_udp"
+            alive_sid = "198_51_100_10_1194_udp"
+            initial_history = {
+                "max_window": 48,
+                "last_updated_unix": 1000,
+                "servers": {
+                    dead_sid: {"h": "111", "last_seen_unix": 1000},
+                    alive_sid: {"h": "111", "last_seen_unix": 1000},
+                },
+                "geo_cache": {"198.51.100.10": {"ts": 1000, "row": {"status": "success", "countryCode": "JP"}}},
+            }
+            with open(os.path.join(in_dir, "history.json"), "w", encoding="utf-8") as hf:
+                json.dump(initial_history, hf)
+
+            def fake_health(ip, port, proto, has_tls_key=False):
+                return (False, None) if ip == "198.51.100.11" else (True, 25)
+
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", side_effect=fake_health):
+                prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=1300)
+
+            loaded = fetch_servers.load_uptime_history(os.path.join(out_dir, "history.json"))
+            self.assertEqual(loaded["servers"][dead_sid]["h"], "1110")
+            self.assertIn("198.51.100.10", loaded["geo_cache"])
+
+            # Next full update at t=2800: dead_sid comes back alive -> history reflects real flap ("11101" = 80%)
+            live = [{"id": dead_sid, "ping_ms": 25, "speed_mbps": 10.0, "e2e_verified": True}]
+            nxt = fetch_servers.apply_history_and_scores(live, loaded, now_unix=2800)
+            self.assertEqual(nxt["servers"][dead_sid]["h"], "11101")
+            self.assertEqual(live[0]["uptime_percent"], 80.0)
+            # alive_sid was absent at t=2800 and NOT pruned at t=1300 -> gets single "0" ("1110")
+            self.assertEqual(nxt["servers"][alive_sid]["h"], "1110")
+
+            # Rapid re-run 120s later (< 900s) does not inflate uptime_checks
+            nxt_rapid = fetch_servers.apply_history_and_scores(live, nxt, now_unix=2920)
+            self.assertEqual(nxt_rapid["servers"][dead_sid]["h"], "11101")
+            self.assertEqual(live[0]["uptime_checks"], 5)
+
+            # Rapid re-run right after a mid-interval prune MUST preserve the '0' outage
+            live_after_prune = [{"id": dead_sid, "ping_ms": 25, "speed_mbps": 10.0, "e2e_verified": True}]
+            nxt_preserve = fetch_servers.apply_history_and_scores(live_after_prune, loaded, now_unix=1400)
+            self.assertEqual(nxt_preserve["servers"][dead_sid]["h"], "11101")
+            self.assertEqual(live_after_prune[0]["uptime_percent"], 80.0)
+
+    def test_prune_resorts_surviving_servers_by_score_and_ping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=6)
+
+            def fake_health(ip, port, proto, has_tls_key=False):
+                if ip == "198.51.100.15":
+                    return False, None
+                if ip == "198.51.100.10":
+                    return True, 350
+                if ip == "198.51.100.14":
+                    return True, 18
+                return True, 120
+
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", side_effect=fake_health):
+                summary = prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2500)
+
+            self.assertTrue(summary["needs_publish"])
+            with open(os.path.join(out_dir, "servers_meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            with open(os.path.join(out_dir, "servers.json"), encoding="utf-8") as f:
+                full = json.load(f)
+            self.assertEqual(meta["servers"][0]["ip"], "198.51.100.14")
+            self.assertEqual(meta["servers"][-1]["ip"], "198.51.100.10")
+            self.assertEqual([s["id"] for s in meta["servers"]], [s["id"] for s in full["servers"]])
+
 
 if __name__ == "__main__":
     unittest.main()

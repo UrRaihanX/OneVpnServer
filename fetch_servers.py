@@ -22,6 +22,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 HEALTH_CHECK_TIMEOUT = float(os.environ.get("HEALTH_CHECK_TIMEOUT", "2.0"))
+HEALTH_PROBE_SAMPLES = int(os.environ.get("HEALTH_PROBE_SAMPLES", "3"))
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "30"))
 MIN_SERVERS_THRESHOLD = int(os.environ.get("MIN_SERVERS_THRESHOLD", "5"))
 MAX_PING_MS = int(os.environ.get("MAX_PING_MS", "800"))
@@ -32,9 +33,15 @@ E2E_MAX_TESTS_PER_GROUP = int(os.environ.get("E2E_MAX_TESTS_PER_GROUP", "0"))
 E2E_SHARED_INFRA_TARGET_PASSES = int(os.environ.get("E2E_SHARED_INFRA_TARGET_PASSES", "0"))
 E2E_SHARED_INFRA_MAX_ATTEMPTS = int(os.environ.get("E2E_SHARED_INFRA_MAX_ATTEMPTS", "0"))
 E2E_REQUIRE_VERIFIED = os.environ.get("E2E_REQUIRE_VERIFIED", "1").strip().lower() not in {"0", "false", "no"}
+E2E_SPEEDTEST_ENABLED = os.environ.get("E2E_SPEEDTEST_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
+E2E_SPEEDTEST_HOST = os.environ.get("E2E_SPEEDTEST_HOST", "speed.cloudflare.com")
+E2E_SPEEDTEST_DOWN_BYTES = int(os.environ.get("E2E_SPEEDTEST_DOWN_BYTES", "524288"))
+E2E_SPEEDTEST_UP_BYTES = int(os.environ.get("E2E_SPEEDTEST_UP_BYTES", "262144"))
+E2E_SPEEDTEST_TIMEOUT_SECONDS = int(os.environ.get("E2E_SPEEDTEST_TIMEOUT_SECONDS", "10"))
 _E2E_THREAD_LOCAL = threading.local()
 HISTORY_INPUT_PATH = os.environ.get("HISTORY_INPUT_PATH", "")
 HISTORY_MAX_RUNS = int(os.environ.get("HISTORY_MAX_RUNS", "48"))
+MIN_HISTORY_SAMPLE_INTERVAL_SECONDS = int(os.environ.get("MIN_HISTORY_SAMPLE_INTERVAL_SECONDS", "900"))
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "dist")
 DATA_BRANCH = os.environ.get("DATA_BRANCH", "data")
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "UrRaihanX/OneVpnServer")
@@ -299,7 +306,56 @@ def check_server_health(ip: str, port: int, proto: str, has_tls_key: bool = Fals
     return check_udp_health(ip, port, has_tls_key=has_tls_key)
 
 
-GEO_URL = "http://ip-api.com/batch"  # free tier is HTTP only; HTTPS needs the paid plan
+def measure_endpoint_quality(
+    ip: str,
+    port: int,
+    proto: str,
+    has_tls_key: bool = False,
+    samples: int | None = None,
+) -> dict:
+    """Measure median RTT, jitter, and probe packet loss across rapid samples (fast-failing on sample 1)."""
+    total = max(1, int(HEALTH_PROBE_SAMPLES if samples is None else samples))
+    alive, first_rtt = check_server_health(ip, port, proto, has_tls_key=has_tls_key)
+    if not alive or first_rtt is None:
+        return {
+            "alive": False,
+            "ping_ms": None,
+            "jitter_ms": None,
+            "packet_loss_percent": 100.0,
+        }
+
+    rtts = [int(first_rtt)]
+    for _ in range(total - 1):
+        ok, rtt = check_server_health(ip, port, proto, has_tls_key=has_tls_key)
+        if ok and rtt is not None:
+            rtts.append(int(rtt))
+
+    sorted_rtts = sorted(rtts)
+    median_ping = sorted_rtts[len(sorted_rtts) // 2]
+    if len(rtts) >= 2:
+        diffs = [abs(rtts[idx + 1] - rtts[idx]) for idx in range(len(rtts) - 1)]
+        jitter_ms = round(sum(diffs) / len(diffs), 1)
+    else:
+        jitter_ms = 0.0
+    loss_pct = round(((total - len(rtts)) / total) * 100.0, 1)
+    return {
+        "alive": True,
+        "ping_ms": median_ping,
+        "jitter_ms": jitter_ms,
+        "packet_loss_percent": loss_pct,
+    }
+
+
+GEO_PROVIDER = os.environ.get("GEO_PROVIDER", "ip-api").strip().lower()
+GEO_HTTPS_PRIMARY_URL = os.environ.get("GEO_HTTPS_PRIMARY_URL", "https://ipwho.is/{ip}")
+GEO_HTTPS_FALLBACK_URL = os.environ.get("GEO_HTTPS_FALLBACK_URL", "https://freeipapi.com/api/json/{ip}")
+GEO_HTTPS_WORKERS = int(os.environ.get("GEO_HTTPS_WORKERS", "6"))
+GEO_CACHE_TTL_SECONDS = int(os.environ.get("GEO_CACHE_TTL_SECONDS", str(7 * 86400)))
+GEO_CACHE_MAX_ENTRIES = int(os.environ.get("GEO_CACHE_MAX_ENTRIES", "2000"))
+
+GEO_URL = "http://ip-api.com/batch"  # primary for accurate Proxy/VPN+Hosting+Mobile detection; free tier is HTTP only
+GEO_SINGLE_URL = "http://ip-api.com/json/{ip}"  # secondary ip-api endpoint (separate 45 req/min quota)
+GEO_SINGLE_MIN_INTERVAL = float(os.environ.get("GEO_SINGLE_MIN_INTERVAL", "1.4"))
 GEO_FIELDS = (
     "status,message,query,continent,continentCode,country,countryCode,"
     "region,regionName,city,lat,lon,timezone,offset,isp,org,as,asname,"
@@ -346,6 +402,36 @@ def post_geo_batch(payload: list):
     return None, {}
 
 
+def fetch_ipapi_single(ip: str) -> tuple[dict | None, dict]:
+    """GET one IP from ip-api.com single-IP endpoint (separate 45 req/min quota)."""
+    if not is_public_ipv4(ip):
+        return None, {}
+    url = GEO_SINGLE_URL.format(ip=quote(ip, safe=""))
+    for attempt in range(2):
+        try:
+            res = requests.get(url, params={"fields": GEO_FIELDS}, headers=HEADERS, timeout=15)
+        except requests.RequestException:
+            if attempt == 0:
+                time.sleep(2)
+                continue
+            return None, {}
+        if res.status_code == 429 and attempt == 0:
+            wait_sec = min(_header_int(res.headers, "X-Ttl", 5) + 1, 65)
+            time.sleep(wait_sec)
+            continue
+        if res.status_code == 200:
+            try:
+                row = res.json()
+            except ValueError:
+                return None, {}
+            if isinstance(row, dict):
+                if row.get("status") == "success":
+                    row.setdefault("query", ip)
+                return row, res.headers
+        break
+    return None, {}
+
+
 def _clean_geo_str(val, max_len: int = 120):
     if not isinstance(val, str):
         return None
@@ -372,8 +458,138 @@ def _clean_geo_offset(val):
     return val
 
 
+def _normalize_ipwhois_payload(ip: str, data: dict) -> dict | None:
+    if not isinstance(data, dict) or data.get("success") is not True:
+        return None
+    conn = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+    tz = data.get("timezone") if isinstance(data.get("timezone"), dict) else {}
+    asn_num = conn.get("asn")
+    org_val = conn.get("org")
+    isp_val = conn.get("isp") or org_val
+    as_str = f"AS{asn_num} {org_val}".strip() if asn_num else None
+    conn_type = str(conn.get("type") or "").strip().lower()
+    return {
+        "status": "success",
+        "query": ip,
+        "country": data.get("country"),
+        "countryCode": data.get("country_code"),
+        "continent": data.get("continent"),
+        "continentCode": data.get("continent_code"),
+        "region": data.get("region_code"),
+        "regionName": data.get("region"),
+        "city": data.get("city"),
+        "lat": data.get("latitude"),
+        "lon": data.get("longitude"),
+        "timezone": tz.get("id"),
+        "offset": tz.get("offset"),
+        "isp": isp_val,
+        "org": org_val,
+        "as": as_str,
+        "asname": org_val,
+        "mobile": (conn_type in {"mobile", "cellular"}) if conn_type else None,
+        "proxy": (conn_type in {"vpn", "proxy", "tor"}) if conn_type else None,
+        "hosting": (conn_type == "hosting") if conn_type else None,
+        "_geo_source": "ipwho.is",
+    }
+
+
+def _normalize_freeipapi_payload(ip: str, data: dict) -> dict | None:
+    if not isinstance(data, dict) or not data.get("countryCode"):
+        return None
+    tzs = data.get("timeZones") if isinstance(data.get("timeZones"), list) else []
+    asn_num = data.get("asn")
+    asn_org = data.get("asnOrganization")
+    as_str = f"AS{asn_num} {asn_org}".strip() if asn_num else None
+    is_proxy = data.get("isProxy") if isinstance(data.get("isProxy"), bool) else None
+    return {
+        "status": "success",
+        "query": ip,
+        "country": data.get("countryName"),
+        "countryCode": data.get("countryCode"),
+        "continent": data.get("continent"),
+        "continentCode": data.get("continentCode"),
+        "region": data.get("regionCode"),
+        "regionName": data.get("regionName"),
+        "city": data.get("cityName"),
+        "lat": data.get("latitude"),
+        "lon": data.get("longitude"),
+        "timezone": tzs[0] if tzs and isinstance(tzs[0], str) else None,
+        "offset": None,
+        "isp": asn_org,
+        "org": asn_org,
+        "as": as_str,
+        "asname": asn_org,
+        "mobile": None,
+        "proxy": is_proxy,
+        "hosting": None,
+        "_geo_source": "freeipapi.com",
+    }
+
+
+def fetch_https_geo_single(ip: str, state: dict | None = None) -> dict | None:
+    """Resolve GeoIP over encrypted HTTPS (ipwho.is primary -> freeipapi.com fallback)."""
+    if not is_public_ipv4(ip):
+        return None
+
+    skip_primary = False
+    state_lock = state.get("lock") if isinstance(state, dict) else None
+    if isinstance(state, dict):
+        if state_lock:
+            with state_lock:
+                skip_primary = bool(state.get("primary_exhausted"))
+        else:
+            skip_primary = bool(state.get("primary_exhausted"))
+
+    def _mark_primary_exhausted() -> None:
+        if not isinstance(state, dict):
+            return
+        if state_lock:
+            with state_lock:
+                state["primary_exhausted"] = True
+        else:
+            state["primary_exhausted"] = True
+
+    primary_url = GEO_HTTPS_PRIMARY_URL.format(ip=quote(ip, safe=""))
+    if not skip_primary and primary_url.startswith("https://"):
+        try:
+            res = requests.get(primary_url, headers=HEADERS, timeout=10)
+            if res.status_code == 429:
+                _mark_primary_exhausted()
+            elif res.status_code == 200:
+                payload = res.json()
+                normalized = _normalize_ipwhois_payload(ip, payload)
+                if normalized:
+                    return normalized
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("success") is False
+                    and "limit" in str(payload.get("message") or "").lower()
+                ):
+                    _mark_primary_exhausted()
+        except (requests.RequestException, ValueError):
+            pass
+
+    fallback_url = GEO_HTTPS_FALLBACK_URL.format(ip=quote(ip, safe=""))
+    if fallback_url.startswith("https://"):
+        for attempt in range(2):
+            try:
+                res = requests.get(fallback_url, headers=HEADERS, timeout=10)
+                if res.status_code == 429 and attempt == 0:
+                    time.sleep(2)
+                    continue
+                if res.status_code == 200:
+                    normalized = _normalize_freeipapi_payload(ip, res.json())
+                    if normalized:
+                        return normalized
+                break
+            except (requests.RequestException, ValueError):
+                break
+
+    return None
+
+
 def apply_geo(server: dict, geo: dict) -> None:
-    """Copy a validated ip-api row onto a server record. Missing/invalid values stay None."""
+    """Copy a validated GeoIP row onto a server record. Missing/invalid values stay None."""
     cc = normalize_country_code(geo.get("countryCode", ""))
     continent_code = _clean_geo_str(geo.get("continentCode"), 4)
     if not continent_code or len(continent_code) != 2 or not continent_code.isalpha():
@@ -401,42 +617,151 @@ def apply_geo(server: dict, geo: dict) -> None:
     server["proxy"] = geo.get("proxy") if isinstance(geo.get("proxy"), bool) else None
     server["hosting"] = geo.get("hosting") if isinstance(geo.get("hosting"), bool) else None
     server["geo_ok"] = True
-    server["geo_source"] = "ip-api.com"
+    server["geo_source"] = _clean_geo_str(geo.get("_geo_source"), 40) or "ip-api.com"
 
 
-def enrich_with_geoip(servers: list):
-    """Batch GeoIP lookup: country, region, city, timezone, ISP/org/ASN, mobile, proxy(VPN/Tor), hosting."""
-    last_request = 0.0
-    failed = 0
-    for i in range(0, len(servers), GEO_BATCH_SIZE):
-        batch = servers[i:i + GEO_BATCH_SIZE]
-        payload = [{"query": s["ip"], "fields": GEO_FIELDS} for s in batch]
-
-        gap = GEO_MIN_INTERVAL - (time.monotonic() - last_request)
-        if last_request and gap > 0:
-            time.sleep(gap)
-        rows, headers = post_geo_batch(payload)
-        last_request = time.monotonic()
-
-        if rows is None:
-            failed += len(batch)
-            print(f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; {len(batch)} servers keep empty geo fields.")
+def _prune_geo_cache(cache: dict, now_unix: int) -> dict:
+    if not isinstance(cache, dict):
+        return {}
+    valid = []
+    for ip, entry in cache.items():
+        if not isinstance(ip, str) or not isinstance(entry, dict):
             continue
+        ts = int(entry.get("ts", 0) or 0)
+        row = entry.get("row")
+        if ts > 0 and (now_unix - ts) <= GEO_CACHE_TTL_SECONDS and isinstance(row, dict):
+            valid.append((ts, ip, {"ts": ts, "row": row}))
+    valid.sort(key=lambda item: item[0], reverse=True)
+    return {ip: payload for _, ip, payload in valid[:max(1, GEO_CACHE_MAX_ENTRIES)]}
 
-        by_query = {row.get("query"): row for row in rows if isinstance(row, dict)}
-        for server in batch:
-            geo = by_query.get(server["ip"])
+
+def enrich_with_geoip(
+    servers: list,
+    geo_cache: dict | None = None,
+    now_unix: int | None = None,
+    provider: str | None = None,
+) -> dict:
+    """Enrich servers with GeoIP metadata (ip-api.com primary + single-IP fallback + 7-day cache by default)."""
+    now = int(time.time()) if now_unix is None else int(now_unix)
+    active_provider = (provider or GEO_PROVIDER or "ip-api").strip().lower()
+    next_cache = _prune_geo_cache(geo_cache or {}, now)
+
+    uncached_servers = []
+    cache_hits = 0
+    for server in servers:
+        cached = next_cache.get(server["ip"])
+        if cached and isinstance(cached.get("row"), dict):
+            apply_geo(server, cached["row"])
+            cache_hits += 1
+        else:
+            uncached_servers.append(server)
+
+    if not uncached_servers:
+        print(f"GeoIP done: {len(servers)}/{len(servers)} resolved ({cache_hits} from cache).")
+        return next_cache
+
+    geo_state = {"lock": threading.Lock(), "primary_exhausted": False}
+
+    def _resolve_via_ipapi_single(target_servers: list) -> int:
+        unique_ips = sorted({s["ip"] for s in target_servers})
+        resolved_by_ip = {}
+        last_single = 0.0
+        for ip in unique_ips:
+            gap = GEO_SINGLE_MIN_INTERVAL - (time.monotonic() - last_single)
+            if last_single and gap > 0:
+                time.sleep(gap)
+            geo, headers = fetch_ipapi_single(ip)
+            last_single = time.monotonic()
             if geo and geo.get("status") == "success":
+                resolved_by_ip[ip] = geo
+                next_cache[ip] = {"ts": now, "row": geo}
+            if headers and _header_int(headers, "X-Rl", 1) <= 0:
+                time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
+
+        misses = 0
+        for server in target_servers:
+            geo = resolved_by_ip.get(server["ip"])
+            if geo:
                 apply_geo(server, geo)
             else:
-                failed += 1
-                reason = (geo or {}).get("message", "no row returned")
-                print(f"GeoIP miss for {server['ip']}: {reason}")
+                misses += 1
+                print(f"GeoIP miss for {server['ip']}: secondary ip-api.com single-IP lookup failed")
+        return misses
 
-        if _header_int(headers, "X-Rl", 1) <= 0:
-            time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
+    def _resolve_via_https(target_servers: list) -> int:
+        unique_ips = sorted({s["ip"] for s in target_servers})
+        resolved_by_ip = {}
+        workers = max(1, min(GEO_HTTPS_WORKERS, len(unique_ips)))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for ip, geo in zip(
+                unique_ips,
+                executor.map(lambda target_ip: fetch_https_geo_single(target_ip, geo_state), unique_ips),
+            ):
+                if geo and geo.get("status") == "success":
+                    resolved_by_ip[ip] = geo
+                    next_cache[ip] = {"ts": now, "row": geo}
 
-    print(f"GeoIP done: {len(servers) - failed}/{len(servers)} resolved.")
+        misses = 0
+        for server in target_servers:
+            geo = resolved_by_ip.get(server["ip"])
+            if geo:
+                apply_geo(server, geo)
+            else:
+                misses += 1
+                print(f"GeoIP miss for {server['ip']}: HTTPS lookup returned no valid record")
+        return misses
+
+    failed = 0
+    if active_provider == "ip-api":
+        servers_by_ip: dict[str, list[dict]] = {}
+        for server in uncached_servers:
+            servers_by_ip.setdefault(server["ip"], []).append(server)
+        unique_ips = sorted(servers_by_ip.keys())
+
+        last_request = 0.0
+        for i in range(0, len(unique_ips), GEO_BATCH_SIZE):
+            ip_batch = unique_ips[i:i + GEO_BATCH_SIZE]
+            payload = [{"query": ip, "fields": GEO_FIELDS} for ip in ip_batch]
+
+            gap = GEO_MIN_INTERVAL - (time.monotonic() - last_request)
+            if last_request and gap > 0:
+                time.sleep(gap)
+            rows, headers = post_geo_batch(payload)
+            last_request = time.monotonic()
+
+            if rows is None:
+                batch_servers = [srv for ip in ip_batch for srv in servers_by_ip[ip]]
+                print(
+                    f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; falling back to secondary "
+                    f"ip-api.com single-IP endpoint for {len(batch_servers)} servers ({len(ip_batch)} unique IPs)."
+                )
+                failed += _resolve_via_ipapi_single(batch_servers)
+                continue
+
+            by_query = {row.get("query"): row for row in rows if isinstance(row, dict)}
+            for ip in ip_batch:
+                geo = by_query.get(ip)
+                targets = servers_by_ip[ip]
+                if geo and geo.get("status") == "success":
+                    next_cache[ip] = {"ts": now, "row": geo}
+                    for server in targets:
+                        apply_geo(server, geo)
+                else:
+                    failed += len(targets)
+                    reason = (geo or {}).get("message", "no row returned")
+                    print(f"GeoIP miss for {ip}: {reason}")
+
+            if _header_int(headers, "X-Rl", 1) <= 0:
+                time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
+    else:
+        failed += _resolve_via_https(uncached_servers)
+
+    next_cache = _prune_geo_cache(next_cache, now)
+    print(
+        f"GeoIP done ({active_provider}): {len(servers) - failed}/{len(servers)} resolved "
+        f"({cache_hits} cached, {len(uncached_servers) - failed} fetched)."
+    )
+    return next_cache
 
 
 def patch_ovpn_config(ovpn_text: str, requires_auth: bool) -> str:
@@ -1095,6 +1420,144 @@ def make_safe_test_profile(ovpn_text: str, pinned_ip: str = None, pinned_port: i
     return cleaned.rstrip() + "\n" + "\n".join(overrides) + "\n", None
 
 
+CONTROL_TLS_RE = re.compile(
+    r"Control Channel:\s*(TLSv1\.[0-9]),\s*cipher\s+(?:TLSv1\.[0-9]\s+|TLSv1/SSLv3\s+)?([A-Za-z0-9_+-]+)",
+    re.IGNORECASE,
+)
+DATA_CIPHER_RE = re.compile(
+    r"(?:Outgoing\s+)?Data Channel:\s*Cipher\s+'([A-Za-z0-9-]+)'",
+    re.IGNORECASE,
+)
+
+
+def parse_openvpn_log_telemetry(log_text: str) -> dict:
+    """Extract negotiated TLS version, control cipher, and data cipher from OpenVPN verb-3 logs."""
+    tls_version = None
+    tls_cipher = None
+    data_cipher = None
+    if log_text:
+        ctrl_match = CONTROL_TLS_RE.search(log_text)
+        if ctrl_match:
+            tls_version = ctrl_match.group(1).upper().replace("TLSV", "TLSv")
+            tls_cipher = ctrl_match.group(2)
+        data_match = DATA_CIPHER_RE.search(log_text)
+        if data_match:
+            data_cipher = data_match.group(1).upper()
+    return {
+        "tls_version": tls_version,
+        "tls_cipher": tls_cipher,
+        "data_cipher": data_cipher,
+    }
+
+
+def inspect_profile_leak_protection(ovpn_text: str) -> dict:
+    """Verify whether a patched OpenVPN profile blocks server-pushed DNS and IPv6 leaks."""
+    lowered_lines = [line.strip().lower() for line in (ovpn_text or "").splitlines() if line.strip()]
+    ignores_pushed_dns = 'pull-filter ignore "dhcp-option dns"' in lowered_lines
+    has_pinned_dns = any(line.startswith("dhcp-option dns ") for line in lowered_lines)
+    ignores_route_v6 = 'pull-filter ignore "route-ipv6"' in lowered_lines
+    ignores_ifconfig_v6 = 'pull-filter ignore "ifconfig-ipv6"' in lowered_lines
+    return {
+        "dns_leak_protected": bool(ignores_pushed_dns and has_pinned_dns),
+        "ipv6_leak_protected": bool(ignores_route_v6 and ignores_ifconfig_v6),
+    }
+
+
+def has_public_ipv6_in_addr_output(stdout: str) -> bool:
+    """Return True only if ip -6 addr output contains a publicly routable global IPv6 address (ignoring RFC 4193 ULA sinks like OpenVPN block-ipv6 fd15:53b6:dead::/64)."""
+    for match in re.finditer(r"\binet6\s+([0-9a-fA-F:]+)(?:/\d+)?", stdout or ""):
+        try:
+            addr = ipaddress.IPv6Address(match.group(1))
+        except ValueError:
+            continue
+        if addr.is_global and not addr.is_private:
+            return True
+    return False
+
+
+def parse_curl_speedtest_output(stdout: str) -> float | None:
+    """Parse '<http_code> <bytes> <speed_bytes_per_sec>' from curl -w into Mbps."""
+    parts = (stdout or "").strip().split()
+    if len(parts) != 3:
+        return None
+    try:
+        http_code = int(parts[0])
+        size_bytes = int(float(parts[1]))
+        speed_bps = float(parts[2])
+    except (TypeError, ValueError):
+        return None
+    if http_code != 200 or size_bytes <= 0 or speed_bps <= 0:
+        return None
+    return round((speed_bps * 8.0) / 1_000_000.0, 2)
+
+
+def run_tunnel_speedtest(
+    tun_device: str,
+    speed_ip: str,
+    isolated_tun: str | None,
+    temp_dir: str,
+    safe_env: dict,
+) -> tuple[float | None, float | None]:
+    """Run lightweight Download and Upload HTTPS speedtest bound directly to the VPN TUN interface."""
+    timeout_sec = max(4, int(E2E_SPEEDTEST_TIMEOUT_SECONDS))
+    sub_timeout = timeout_sec + 5
+    base_cmd = (
+        ["sudo", "curl", "-4", "--interface", tun_device]
+        if isolated_tun
+        else ["curl", "-4"]
+    ) + [
+        "--resolve", f"{E2E_SPEEDTEST_HOST}:443:{speed_ip}",
+        "--noproxy", "*", "--silent", "--show-error",
+        "--connect-timeout", "6", "--max-time", str(timeout_sec),
+    ]
+
+    down_mbps = None
+    down_transport_ok = False
+    try:
+        down_bytes = max(1024, int(E2E_SPEEDTEST_DOWN_BYTES))
+        down_res = subprocess.run(
+            base_cmd + [
+                "-o", os.devnull,
+                "-w", "%{http_code} %{size_download} %{speed_download}",
+                f"https://{E2E_SPEEDTEST_HOST}/__down?bytes={down_bytes}",
+            ],
+            capture_output=True, text=True, timeout=sub_timeout, env=safe_env,
+        )
+        if down_res.returncode == 0:
+            down_transport_ok = True
+            down_mbps = parse_curl_speedtest_output(down_res.stdout)
+    except (Exception, subprocess.TimeoutExpired):
+        down_mbps = None
+
+    if not down_transport_ok:
+        return None, None
+
+    up_mbps = None
+    try:
+        up_bytes = max(1024, int(E2E_SPEEDTEST_UP_BYTES))
+        up_path = os.path.join(temp_dir, "upload.bin")
+        with open(up_path, "wb") as up_file:
+            up_file.write(b"\x00" * up_bytes)
+        os.chmod(up_path, 0o644)
+        up_res = subprocess.run(
+            base_cmd + [
+                "-X", "POST",
+                "--data-binary", f"@{up_path}",
+                "-H", "Content-Type: application/octet-stream",
+                "-o", os.devnull,
+                "-w", "%{http_code} %{size_upload} %{speed_upload}",
+                f"https://{E2E_SPEEDTEST_HOST}/__up",
+            ],
+            capture_output=True, text=True, timeout=sub_timeout, env=safe_env,
+        )
+        if up_res.returncode == 0:
+            up_mbps = parse_curl_speedtest_output(up_res.stdout)
+    except (Exception, subprocess.TimeoutExpired):
+        up_mbps = None
+
+    return down_mbps, up_mbps
+
+
 def run_openvpn_end_to_end(item: dict):
     """Establish a real tunnel and verify HTTPS egress without changing the default route."""
     pinned_ip = item.get("ip")
@@ -1150,6 +1613,8 @@ def run_openvpn_end_to_end(item: dict):
         route_ip = None
         route_added = False
         rule_added = False
+        speed_ip = None
+        speed_route_added = False
         slot_id = getattr(_E2E_THREAD_LOCAL, "slot_id", None)
         isolated_tun = f"tunovpn{slot_id}" if slot_id is not None else None
         table_id = str(120 + int(slot_id)) if slot_id is not None else None
@@ -1163,6 +1628,7 @@ def run_openvpn_end_to_end(item: dict):
             ]
             if isolated_tun:
                 ovpn_cmd.extend(["--dev", isolated_tun, "--dev-type", "tun"])
+            handshake_start = time.monotonic()
             process = subprocess.Popen(
                 ovpn_cmd,
                 stdout=subprocess.DEVNULL,
@@ -1172,14 +1638,18 @@ def run_openvpn_end_to_end(item: dict):
             )
 
             handshake_timeout = max(10.0, float(E2E_HANDSHAKE_TIMEOUT_SECONDS))
-            deadline = time.monotonic() + handshake_timeout
+            deadline = handshake_start + handshake_timeout
             connected = False
+            final_log_text = ""
+            handshake_ms = None
             while time.monotonic() < deadline:
                 if os.path.exists(log_path):
                     with open(log_path, "r", encoding="utf-8", errors="ignore") as handle:
                         log_text = handle.read()
                     if "Initialization Sequence Completed" in log_text:
                         connected = True
+                        final_log_text = log_text
+                        handshake_ms = max(1, int((time.monotonic() - handshake_start) * 1000))
                         break
                     failure_markers = (
                         "AUTH_FAILED", "Exiting due to fatal error", "Options error",
@@ -1279,10 +1749,12 @@ def run_openvpn_end_to_end(item: dict):
                 "--connect-timeout", "8", "--max-time", "12",
                 "https://api.ipify.org",
             ]
+            egress_start = time.monotonic()
             egress = subprocess.run(
                 curl_cmd,
                 capture_output=True, text=True, timeout=15, env=safe_env,
             )
+            e2e_ping_ms = max(1, int((time.monotonic() - egress_start) * 1000))
             if egress.returncode != 0:
                 error_detail = (egress.stderr or egress.stdout).strip()
                 return False, (
@@ -1295,6 +1767,76 @@ def run_openvpn_end_to_end(item: dict):
                 return False, "tunnel returned an invalid egress-IP response"
             if not exit_ip.is_global:
                 return False, "tunnel egress did not return a public IP"
+
+            tls_info = parse_openvpn_log_telemetry(final_log_text)
+            leak_info = inspect_profile_leak_protection(item.get("_ovpn_text", ""))
+            # Live TUN IPv6 check: verify no global IPv6 address was assigned onto the tunnel interface.
+            v6_check = subprocess.run(
+                ["ip", "-6", "addr", "show", "dev", tun_device, "scope", "global"],
+                capture_output=True, text=True, timeout=5,
+            )
+            has_global_tun_v6 = bool(v6_check.returncode == 0 and has_public_ipv6_in_addr_output(v6_check.stdout))
+            item["e2e_handshake_ms"] = handshake_ms
+            item["e2e_ping_ms"] = e2e_ping_ms
+            item["tls_version"] = tls_info["tls_version"]
+            item["tls_cipher"] = tls_info["tls_cipher"]
+            item["data_cipher"] = tls_info["data_cipher"]
+            item["exit_ip"] = str(exit_ip)
+            item["dns_leak_protected"] = leak_info["dns_leak_protected"]
+            item["ipv6_leak_protected"] = bool(leak_info["ipv6_leak_protected"] and not has_global_tun_v6)
+
+            if E2E_SPEEDTEST_ENABLED:
+                speed_ip = getattr(_E2E_THREAD_LOCAL, "speed_ip", None)
+                if not speed_ip:
+                    try:
+                        speed_ip = socket.gethostbyname(E2E_SPEEDTEST_HOST)
+                    except OSError:
+                        speed_ip = None
+                if speed_ip and is_public_ipv4(speed_ip):
+                    speed_route_ok = False
+                    if isolated_tun and table_id and rule_pref:
+                        if speed_ip == route_ip:
+                            speed_route_ok = True
+                        else:
+                            sp_route = subprocess.run(
+                                ["sudo", "ip", "route", "replace", f"{speed_ip}/32", "dev", tun_device, "table", table_id],
+                                capture_output=True, text=True, timeout=5,
+                            )
+                            speed_route_ok = sp_route.returncode == 0
+                        if speed_route_ok:
+                            sp_check = subprocess.run(
+                                ["ip", "-4", "route", "get", speed_ip, "oif", tun_device],
+                                capture_output=True, text=True, timeout=5,
+                            )
+                            speed_route_ok = sp_check.returncode == 0 and bool(
+                                re.search(rf"\bdev\s+{re.escape(tun_device)}\b", sp_check.stdout)
+                            )
+                    else:
+                        if speed_ip == route_ip:
+                            speed_route_ok = True
+                        else:
+                            sp_route = subprocess.run(
+                                ["sudo", "ip", "route", "add", f"{speed_ip}/32", "dev", tun_device],
+                                capture_output=True, text=True, timeout=5,
+                            )
+                            if sp_route.returncode == 0:
+                                speed_route_added = True
+                                speed_route_ok = True
+                        if speed_route_ok:
+                            sp_check = subprocess.run(
+                                ["ip", "-4", "route", "get", speed_ip],
+                                capture_output=True, text=True, timeout=5,
+                            )
+                            speed_route_ok = sp_check.returncode == 0 and bool(
+                                re.search(rf"\bdev\s+{re.escape(tun_device)}\b", sp_check.stdout)
+                            )
+                    if speed_route_ok:
+                        down_mbps, up_mbps = run_tunnel_speedtest(
+                            tun_device, speed_ip, isolated_tun, temp_dir, safe_env
+                        )
+                        item["download_mbps"] = down_mbps
+                        item["upload_mbps"] = up_mbps
+
             return True, f"tunnel and HTTPS egress verified ({exit_ip})"
         except Exception as exc:
             return False, f"end-to-end test error: {exc}"
@@ -1316,14 +1858,23 @@ def run_openvpn_end_to_end(item: dict):
                         )
                     except Exception:
                         pass
-            elif route_added and route_ip:
-                try:
-                    subprocess.run(
-                        ["sudo", "ip", "route", "del", f"{route_ip}/32"],
-                        capture_output=True, timeout=5,
-                    )
-                except Exception:
-                    pass
+            else:
+                if speed_route_added and speed_ip and speed_ip != route_ip:
+                    try:
+                        subprocess.run(
+                            ["sudo", "ip", "route", "del", f"{speed_ip}/32"],
+                            capture_output=True, timeout=5,
+                        )
+                    except Exception:
+                        pass
+                if route_added and route_ip:
+                    try:
+                        subprocess.run(
+                            ["sudo", "ip", "route", "del", f"{route_ip}/32"],
+                            capture_output=True, timeout=5,
+                        )
+                    except Exception:
+                        pass
             try:
                 openvpn_pid = ""
                 if os.path.exists(pid_path):
@@ -1411,12 +1962,19 @@ def run_end_to_end_checks(healthy_servers: list):
             if pos < len(q):
                 interleaved.append((key, q[pos]))
 
-    # Resolve egress check IP once so parallel workers do not hammer DNS.
+    # Resolve egress and speedtest check IPs once so parallel workers do not hammer DNS.
     shared_egress_ip = None
     try:
         shared_egress_ip = socket.gethostbyname("api.ipify.org")
     except OSError:
         shared_egress_ip = None
+
+    shared_speed_ip = None
+    if E2E_SPEEDTEST_ENABLED:
+        try:
+            shared_speed_ip = socket.gethostbyname(E2E_SPEEDTEST_HOST)
+        except OSError:
+            shared_speed_ip = None
 
     failed_ids = set()
     state_lock = threading.Lock()
@@ -1447,6 +2005,7 @@ def run_end_to_end_checks(healthy_servers: list):
 
             _E2E_THREAD_LOCAL.slot_id = slot_id if workers > 1 else None
             _E2E_THREAD_LOCAL.egress_ip = shared_egress_ip
+            _E2E_THREAD_LOCAL.speed_ip = shared_speed_ip
             ok, detail = run_openvpn_end_to_end(server)
             print(
                 f"{source.upper()} E2E {'PASS' if ok else 'ATTEMPT FAILED'}: {proto.upper()} "
@@ -1463,6 +2022,7 @@ def run_end_to_end_checks(healthy_servers: list):
         finally:
             _E2E_THREAD_LOCAL.slot_id = None
             _E2E_THREAD_LOCAL.egress_ip = None
+            _E2E_THREAD_LOCAL.speed_ip = None
             slot_pool.put(slot_id)
 
     if workers == 1:
@@ -1592,43 +2152,60 @@ def build_client_ping_config(ip: str, port: int, proto: str, has_tls_key: bool =
 
 
 def load_uptime_history(path: str) -> dict:
-    """Load rolling uptime history JSON from previous run; return empty state if missing/invalid."""
+    """Load rolling uptime history and GeoIP cache from previous run; return empty state if missing/invalid."""
+    empty = {"max_window": HISTORY_MAX_RUNS, "last_updated_unix": 0, "servers": {}, "geo_cache": {}}
     if not path or not os.path.isfile(path):
-        return {"max_window": HISTORY_MAX_RUNS, "servers": {}}
+        return empty
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         servers = data.get("servers", {})
         if not isinstance(servers, dict):
-            return {"max_window": HISTORY_MAX_RUNS, "servers": {}}
+            return empty
         cleaned = {}
         for sid, entry in servers.items():
             if not isinstance(sid, str) or not isinstance(entry, dict):
                 continue
             hist = "".join(ch for ch in str(entry.get("h", "")) if ch in {"0", "1"})[-HISTORY_MAX_RUNS:]
             if hist:
-                cleaned[sid] = {
+                item_state = {
                     "h": hist,
                     "last_seen_unix": int(entry.get("last_seen_unix", 0) or 0),
                 }
-        return {"max_window": HISTORY_MAX_RUNS, "servers": cleaned}
+                last_down = int(entry.get("last_down_unix", 0) or 0)
+                if last_down > 0:
+                    item_state["last_down_unix"] = last_down
+                cleaned[sid] = item_state
+        raw_geo_cache = data.get("geo_cache", {})
+        return {
+            "max_window": HISTORY_MAX_RUNS,
+            "last_updated_unix": int(data.get("last_updated_unix", 0) or 0),
+            "servers": cleaned,
+            "geo_cache": raw_geo_cache if isinstance(raw_geo_cache, dict) else {},
+        }
     except Exception:
-        return {"max_window": HISTORY_MAX_RUNS, "servers": {}}
+        return empty
 
 
 def compute_server_score(server: dict) -> int:
-    """Compute a 0-100 quality score from ping, rolling uptime, E2E verification, and speed."""
+    """Compute a 0-100 quality score from latency, jitter/loss stability, rolling uptime, E2E speed, and throughput."""
     ping_ms = server.get("ping_ms")
     if isinstance(ping_ms, (int, float)) and ping_ms > 0:
         if ping_ms <= 50:
-            ping_pts = 40.0
+            ping_pts = 35.0
         elif ping_ms >= MAX_PING_MS:
             ping_pts = 0.0
         else:
             span = max(1.0, float(MAX_PING_MS - 50))
-            ping_pts = 40.0 * (1.0 - (float(ping_ms) - 50.0) / span)
+            ping_pts = 35.0 * (1.0 - (float(ping_ms) - 50.0) / span)
     else:
         ping_pts = 0.0
+
+    loss_pct = float(server.get("packet_loss_percent", 0.0) or 0.0)
+    jitter_ms = float(server.get("jitter_ms", 0.0) or 0.0)
+    loss_penalty = min(12.0, max(0.0, loss_pct) * 0.25)
+    jitter_penalty = min(6.0, max(0.0, jitter_ms - 10.0) * 0.1)
+    stability_pts = max(0.0, 15.0 - loss_penalty - jitter_penalty)
 
     uptime_pct = float(server.get("uptime_percent", 0.0) or 0.0)
     uptime_checks = int(server.get("uptime_checks", 0) or 0)
@@ -1641,52 +2218,101 @@ def compute_server_score(server: dict) -> int:
     else:
         uptime_pts = (uptime_pct / 100.0) * 25.0
 
-    e2e_pts = 20.0 if server.get("e2e_verified") else 0.0
-
-    speed_mbps = float(server.get("speed_mbps", 0.0) or 0.0)
-    if speed_mbps > 0:
-        speed_pts = min(15.0, (speed_mbps / 50.0) * 15.0)
+    if server.get("e2e_verified"):
+        handshake_ms = server.get("e2e_handshake_ms")
+        if isinstance(handshake_ms, (int, float)) and handshake_ms > 0:
+            if handshake_ms <= 2000:
+                handshake_bonus = 5.0
+            elif handshake_ms >= 12000:
+                handshake_bonus = 0.0
+            else:
+                handshake_bonus = 5.0 * (1.0 - (float(handshake_ms) - 2000.0) / 10000.0)
+        else:
+            handshake_bonus = 4.0
+        e2e_pts = 10.0 + handshake_bonus
     else:
-        # Providers like RiseupVPN do not report advertised Mbps; assign neutral midpoint.
-        speed_pts = 8.0
+        e2e_pts = 0.0
 
-    return max(0, min(100, int(round(ping_pts + uptime_pts + e2e_pts + speed_pts))))
+    measured_down = float(server.get("download_mbps") or 0.0)
+    effective_speed = measured_down if measured_down > 0 else float(server.get("speed_mbps", 0.0) or 0.0)
+    if effective_speed > 0:
+        speed_pts = min(10.0, (effective_speed / 50.0) * 10.0)
+    else:
+        # Providers like RiseupVPN do not report advertised CSV Mbps; assign fair baseline.
+        speed_pts = 7.5
+
+    return max(0, min(100, int(round(ping_pts + stability_pts + uptime_pts + e2e_pts + speed_pts))))
 
 
-def apply_history_and_scores(servers: list, prev_history: dict, now_unix: int | None = None) -> dict:
-    """Update rolling uptime history with current live servers and attach uptime & score fields."""
+def apply_history_and_scores(
+    servers: list,
+    prev_history: dict,
+    now_unix: int | None = None,
+    geo_cache: dict | None = None,
+) -> dict:
+    """Update rolling uptime history (with rapid-rerun & prune deduplication) and attach uptime & score fields."""
     ts = int(time.time()) if now_unix is None else int(now_unix)
     window = max(1, int(HISTORY_MAX_RUNS))
-    prev_servers = prev_history.get("servers", {}) if isinstance(prev_history, dict) else {}
+    prev_dict = prev_history if isinstance(prev_history, dict) else {}
+    prev_servers = prev_dict.get("servers", {}) if isinstance(prev_dict.get("servers"), dict) else {}
+    prev_updated = int(prev_dict.get("last_updated_unix", 0) or 0)
+    is_rapid_rerun = prev_updated > 0 and 0 <= (ts - prev_updated) < MIN_HISTORY_SAMPLE_INTERVAL_SECONDS
+
     live_ids = {s["id"] for s in servers}
     next_servers = {}
 
     for server in servers:
         sid = server["id"]
-        old_hist = str(prev_servers.get(sid, {}).get("h", ""))
-        new_hist = (old_hist + "1")[-window:]
+        prev_entry = prev_servers.get(sid, {}) if isinstance(prev_servers.get(sid), dict) else {}
+        old_hist = str(prev_entry.get("h", ""))
+        prev_down = int(prev_entry.get("last_down_unix", 0) or 0)
+        pruned_after_last_full = prev_updated > 0 and prev_down > prev_updated and old_hist.endswith("0")
+        if is_rapid_rerun and old_hist and not pruned_after_last_full:
+            new_hist = (old_hist[:-1] + "1")[-window:]
+        else:
+            new_hist = (old_hist + "1")[-window:]
         checks = len(new_hist)
         up = new_hist.count("1")
         server["uptime_percent"] = round((up / checks) * 100.0, 1) if checks else 100.0
         server["uptime_checks"] = checks
         server["score"] = compute_server_score(server)
-        next_servers[sid] = {"h": new_hist, "last_seen_unix": ts}
+        next_entry = {"h": new_hist, "last_seen_unix": ts}
+        if prev_down > 0:
+            next_entry["last_down_unix"] = prev_down
+        next_servers[sid] = next_entry
 
     for sid, entry in prev_servers.items():
-        if sid in live_ids:
+        if sid in live_ids or not isinstance(entry, dict):
             continue
-        new_hist = (str(entry.get("h", "")) + "0")[-window:]
+        old_hist = str(entry.get("h", ""))
+        last_down = int(entry.get("last_down_unix", 0) or 0)
+        already_recorded_by_prune = prev_updated > 0 and last_down > prev_updated and old_hist.endswith("0")
+        if already_recorded_by_prune:
+            new_hist = old_hist[-window:]
+        elif is_rapid_rerun and old_hist:
+            new_hist = (old_hist[:-1] + "0")[-window:]
+            last_down = ts
+        else:
+            new_hist = (old_hist + "0")[-window:]
+            last_down = ts
         if "1" in new_hist:
-            next_servers[sid] = {
+            next_entry = {
                 "h": new_hist,
                 "last_seen_unix": int(entry.get("last_seen_unix", 0) or 0),
             }
+            if last_down > 0:
+                next_entry["last_down_unix"] = last_down
+            next_servers[sid] = next_entry
 
-    return {
+    active_geo_cache = geo_cache if isinstance(geo_cache, dict) else prev_dict.get("geo_cache", {})
+    result = {
         "max_window": window,
-        "last_updated_unix": ts,
+        "last_updated_unix": prev_updated if is_rapid_rerun else ts,
         "servers": next_servers,
     }
+    if isinstance(active_geo_cache, dict) and active_geo_cache:
+        result["geo_cache"] = active_geo_cache
+    return result
 
 
 def process_server(item):
@@ -1695,14 +2321,16 @@ def process_server(item):
     if cert_info["cert_not_after_unix"] is not None and cert_info["cert_not_after_unix"] <= now_unix:
         return None
     has_tls_key = bool(item.get("has_tls_key", False))
-    alive, ping_ms = check_server_health(
+    quality = measure_endpoint_quality(
         item["ip"],
         item["port"],
         item["protocol"],
         has_tls_key=has_tls_key,
     )
-    if not alive or ping_ms is None:
+    if not quality["alive"] or quality["ping_ms"] is None:
         return None
+    ping_ms = quality["ping_ms"]
+    leak_info = inspect_profile_leak_protection(item["ovpn_text"])
     cc = normalize_country_code(item["country_code"])
     server_id = make_server_id(item["ip"], item["port"], item["protocol"], item.get("source", "vpngate"))
     config_path = f"configs/{server_id}.ovpn"
@@ -1735,7 +2363,11 @@ def process_server(item):
         "geo_ok": False,
         "geo_source": None,
         "ping_ms": ping_ms,
+        "jitter_ms": quality["jitter_ms"],
+        "packet_loss_percent": quality["packet_loss_percent"],
         "speed_mbps": float(item.get("speed_mbps", 0.0) or 0.0),
+        "download_mbps": None,
+        "upload_mbps": None,
         "source": item["source"],
         "_publishable": bool(item.get("publishable", True)),
         "_has_tls_key": has_tls_key,
@@ -1745,6 +2377,14 @@ def process_server(item):
         "config_url": f"{CDN_BASE_URL}/{config_path}",
         "client_ping": build_client_ping_config(item["ip"], item["port"], item["protocol"], has_tls_key),
         "e2e_verified": False,
+        "e2e_handshake_ms": None,
+        "e2e_ping_ms": None,
+        "tls_version": None,
+        "tls_cipher": None,
+        "data_cipher": None,
+        "exit_ip": None,
+        "dns_leak_protected": leak_info["dns_leak_protected"],
+        "ipv6_leak_protected": leak_info["ipv6_leak_protected"],
         "last_verified_unix": verified_unix,
         "cert_not_after_unix": cert_info["cert_not_after_unix"],
         "client_cert_not_after_unix": cert_info["client_cert_not_after_unix"],
@@ -1912,11 +2552,16 @@ def main():
             print(f"::error::{message}")
         return 2
 
-    print(f"Running GeoIP lookup for {len(publishable_servers)} publishable live servers...")
-    enrich_with_geoip(publishable_servers)
-
     prev_history = load_uptime_history(HISTORY_INPUT_PATH)
-    next_history = apply_history_and_scores(publishable_servers, prev_history)
+
+    print(f"Running GeoIP lookup for {len(publishable_servers)} publishable live servers...")
+    updated_geo_cache = enrich_with_geoip(publishable_servers, geo_cache=prev_history.get("geo_cache"))
+
+    next_history = apply_history_and_scores(
+        publishable_servers,
+        prev_history,
+        geo_cache=updated_geo_cache,
+    )
 
     publishable_servers.sort(
         key=lambda x: (not x.get("e2e_verified", False), -x.get("score", 0), x["ping_ms"])
