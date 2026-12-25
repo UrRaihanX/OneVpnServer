@@ -151,32 +151,20 @@ jobs:
       - name: Validate bundle integrity before publish
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, re, sys
-          root = os.path.abspath("dist")
-          if any(os.path.islink(os.path.join(dp, f)) for dp, dn, fn in os.walk(root) for f in fn + dn):
-              sys.exit("Refusing to publish bundle containing symlinks.")
-          with open(os.path.join(root, "servers_meta.json"), encoding="utf-8") as f:
-              meta = json.load(f)
-          with open(os.path.join(root, "servers.json"), encoding="utf-8") as f:
-              full = json.load(f)
-          servers = meta.get("servers", [])
-          min_servers = int(os.environ.get("MIN_SERVERS_THRESHOLD", "5"))
-          if len(servers) < min_servers or len(servers) != len(full.get("servers", [])):
-              sys.exit(f"Invalid server bundle count: meta={len(servers)}")
-          path_re = re.compile(r"^configs/[A-Za-z0-9._-]+\.ovpn$")
-          for s in servers:
-              cp = s.get("config_path", "")
-              if not path_re.match(cp):
-                  sys.exit(f"Invalid config_path: {cp!r}")
-              target = os.path.abspath(os.path.join(root, cp))
-              if not target.startswith(os.path.join(root, "configs") + os.sep) or not os.path.isfile(target):
-                  sys.exit(f"Missing or invalid config file: {cp}")
-              expected = (s.get("config_sha256") or "").lower()
-              with open(target, "rb") as cf:
-                  actual = hashlib.sha256(cf.read()).hexdigest()
-              if expected != actual:
-                  sys.exit(f"SHA-256 mismatch for {cp}: expected {expected!r}, got {actual!r}")
-          print(f"Validated bundle with {len(servers)} servers.")
+          import os
+          import fetch_servers
+          min_servers = int(os.environ.get("MIN_SERVERS_THRESHOLD", str(fetch_servers.MIN_SERVERS_THRESHOLD)))
+          require_e2e = (
+              os.environ.get("RUN_E2E_TESTS", "1").strip().lower() not in {"0", "false", "no"}
+              and fetch_servers.E2E_REQUIRE_VERIFIED
+          )
+          summary = fetch_servers.validate_output_bundle(
+              "dist",
+              min_servers=min_servers,
+              require_sha256=True,
+              require_e2e_verified=require_e2e,
+          )
+          print(f"Validated bundle with {summary['total_servers']} servers.")
           PY
 
       - name: Sign server manifests (Ed25519)

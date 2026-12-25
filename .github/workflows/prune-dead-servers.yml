@@ -74,6 +74,17 @@ jobs:
             --message "prune_dead_servers.py exited unexpectedly. Run: ${RUN_URL}"
           exit 1
 
+      - name: Validate pruned bundle integrity before publish
+        if: steps.prune_step.outputs.needs_publish == 'true'
+        run: |
+          python3 - <<'PY'
+          import os
+          import fetch_servers
+          min_servers = int(os.environ.get("MIN_SERVERS_THRESHOLD", str(fetch_servers.MIN_SERVERS_THRESHOLD)))
+          summary = fetch_servers.validate_output_bundle("dist", min_servers=min_servers, require_sha256=True)
+          print(f"Validated pruned bundle with {summary['total_servers']} servers.")
+          PY
+
       - name: Sign pruned manifests (Ed25519)
         if: steps.prune_step.outputs.needs_publish == 'true'
         env:

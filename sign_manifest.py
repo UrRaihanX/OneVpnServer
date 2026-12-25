@@ -8,8 +8,10 @@ Writes detached base64-encoded 64-byte Ed25519 signatures to:
 """
 
 import base64
+import json
 import os
 import sys
+import tempfile
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -35,19 +37,51 @@ REQUIRED_MANIFESTS = ("servers_meta.json", "servers.json")
 
 def sign_bundle(output_dir: str, raw_key: str) -> list[str]:
     key = load_private_key(raw_key)
-    written = []
+    payloads: list[tuple[str, bytes]] = []
+    server_counts: list[int] = []
+
     for name in REQUIRED_MANIFESTS:
         target = os.path.join(output_dir, name)
-        if not os.path.isfile(target):
+        if not os.path.isfile(target) or os.path.islink(target):
             raise FileNotFoundError(f"Required manifest file not found: {target}")
         with open(target, "rb") as f:
             payload = f.read()
-        sig_b64 = base64.b64encode(key.sign(payload)).decode("ascii")
-        sig_path = target + ".sig"
-        with open(sig_path, "w", encoding="ascii") as f:
-            f.write(sig_b64 + "\n")
-        written.append(sig_path)
-    return written
+        parsed = json.loads(payload.decode("utf-8"))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("servers"), list):
+            raise ValueError(f"Invalid manifest JSON structure in {target}")
+        payloads.append((target, payload))
+        server_counts.append(len(parsed["servers"]))
+
+    if len(set(server_counts)) > 1:
+        raise ValueError(f"Manifest server count mismatch across {REQUIRED_MANIFESTS}: {server_counts}")
+
+    staged: list[tuple[str, str]] = []
+    try:
+        for target, payload in payloads:
+            sig_b64 = base64.b64encode(key.sign(payload)).decode("ascii")
+            sig_path = target + ".sig"
+            fd, tmp_path = tempfile.mkstemp(prefix=".sig-tmp-", dir=os.path.dirname(os.path.abspath(sig_path)))
+            try:
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    f.write(sig_b64 + "\n")
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise
+            staged.append((tmp_path, sig_path))
+
+        written = []
+        for tmp_path, sig_path in staged:
+            os.replace(tmp_path, sig_path)
+            written.append(sig_path)
+        return written
+    finally:
+        for tmp_path, _ in staged:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 def main(argv: list[str] | None = None) -> int:

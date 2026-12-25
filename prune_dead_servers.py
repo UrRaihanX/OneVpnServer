@@ -117,12 +117,20 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
     kept_meta = []
     kept_full = []
     removed_ids = []
+    removed_config_paths = []
     for srv in meta_servers:
         sid = str(srv.get("id") or "")
         ok, quality, _ = results.get(sid, (False, None, "missing"))
         if not ok:
             removed_ids.append(sid)
+            raw_cp = str(srv.get("config_path") or "")
+            if fetch_servers.CONFIG_PATH_RE.match(raw_cp):
+                removed_config_paths.append(raw_cp)
             continue
+        orig_full = full_by_id.get(sid)
+        if orig_full is None:
+            raise ValueError(f"Manifest parity mismatch: live server {sid!r} missing from servers.json")
+
         updated_meta = dict(srv)
         if quality is not None:
             if quality.get("ping_ms") is not None:
@@ -135,17 +143,15 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
         updated_meta["score"] = fetch_servers.compute_server_score(updated_meta)
         kept_meta.append(updated_meta)
 
-        orig_full = full_by_id.get(sid)
-        if orig_full is not None:
-            updated_full = dict(orig_full)
-            updated_full["ping_ms"] = updated_meta["ping_ms"]
-            if "jitter_ms" in updated_meta:
-                updated_full["jitter_ms"] = updated_meta["jitter_ms"]
-            if "packet_loss_percent" in updated_meta:
-                updated_full["packet_loss_percent"] = updated_meta["packet_loss_percent"]
-            updated_full["last_verified_unix"] = now
-            updated_full["score"] = updated_meta["score"]
-            kept_full.append(updated_full)
+        updated_full = dict(orig_full)
+        updated_full["ping_ms"] = updated_meta["ping_ms"]
+        if "jitter_ms" in updated_meta:
+            updated_full["jitter_ms"] = updated_meta["jitter_ms"]
+        if "packet_loss_percent" in updated_meta:
+            updated_full["packet_loss_percent"] = updated_meta["packet_loss_percent"]
+        updated_full["last_verified_unix"] = now
+        updated_full["score"] = updated_meta["score"]
+        kept_full.append(updated_full)
 
     if not removed_ids:
         return {
@@ -155,6 +161,7 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             "needs_publish": False,
             "needs_full_refresh": False,
             "removed_ids": [],
+            "removed_config_paths": [],
         }
 
     min_prune_required = MIN_SERVERS_THRESHOLD
@@ -172,25 +179,45 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             "needs_publish": False,
             "needs_full_refresh": True,
             "removed_ids": removed_ids,
+            "removed_config_paths": removed_config_paths,
         }
 
     sort_key = lambda x: (not x.get("e2e_verified", False), -x.get("score", 0), x.get("ping_ms", 999999))
     kept_meta.sort(key=sort_key)
     kept_full.sort(key=sort_key)
+    kept_full_by_id = {s.get("id"): s for s in kept_full}
 
+    input_configs_root = os.path.abspath(os.path.join(input_dir, "configs"))
     parent_dir = os.path.dirname(os.path.abspath(output_dir))
     os.makedirs(parent_dir, exist_ok=True)
     staging_dir = tempfile.mkdtemp(prefix=".onevpn-prune-", dir=parent_dir)
     backup_dir = None
     try:
-        configs_out = os.path.join(staging_dir, "configs")
+        configs_out = os.path.abspath(os.path.join(staging_dir, "configs"))
         os.makedirs(configs_out, exist_ok=True)
         for srv in kept_meta:
             cp = str(srv.get("config_path") or "")
-            src_cfg = os.path.join(input_dir, cp)
-            dst_cfg = os.path.join(staging_dir, cp)
+            if not fetch_servers.CONFIG_PATH_RE.match(cp):
+                raise ValueError(f"Invalid config_path in snapshot: {cp!r}")
+            src_cfg = os.path.abspath(os.path.join(input_dir, cp))
+            dst_cfg = os.path.abspath(os.path.join(staging_dir, cp))
+            if not src_cfg.startswith(input_configs_root + os.sep) or os.path.islink(src_cfg):
+                raise ValueError(f"Unsafe or symlinked source config_path: {cp!r}")
+            if not dst_cfg.startswith(configs_out + os.sep):
+                raise ValueError(f"Unsafe destination config_path: {cp!r}")
             if not os.path.isfile(src_cfg):
                 raise FileNotFoundError(f"Missing config file for live server: {cp}")
+            with open(src_cfg, "rb") as cf:
+                cfg_bytes = cf.read()
+            actual_sha = fetch_servers.hashlib.sha256(cfg_bytes).hexdigest()
+            expected_sha = str(srv.get("config_sha256") or "").strip().lower()
+            if expected_sha and expected_sha != actual_sha:
+                raise ValueError(f"SHA-256 mismatch for {cp}: expected {expected_sha!r}, got {actual_sha!r}")
+            if not expected_sha:
+                srv["config_sha256"] = actual_sha
+                matching_full = kept_full_by_id.get(srv.get("id"))
+                if matching_full is not None:
+                    matching_full["config_sha256"] = actual_sha
             os.makedirs(os.path.dirname(dst_cfg), exist_ok=True)
             shutil.copy2(src_cfg, dst_cfg)
 
@@ -218,6 +245,12 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             except Exception:
                 shutil.copy2(history_path, os.path.join(staging_dir, "history.json"))
 
+        fetch_servers.validate_output_bundle(
+            staging_dir,
+            min_servers=MIN_SERVERS_THRESHOLD,
+            require_sha256=True,
+        )
+
         if os.path.exists(output_dir):
             backup_dir = output_dir + ".backup-" + str(os.getpid())
             os.replace(output_dir, backup_dir)
@@ -239,6 +272,7 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
         "needs_publish": True,
         "needs_full_refresh": False,
         "removed_ids": removed_ids,
+        "removed_config_paths": removed_config_paths,
     }
 
 

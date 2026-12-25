@@ -55,6 +55,29 @@ class SignManifestFailClosedTests(unittest.TestCase):
                 rc = sign_manifest.main([tmp])
             self.assertEqual(rc, 1)
             self.assertIn("servers.json", err.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(tmp, "servers_meta.json.sig")))
+
+    def test_sign_bundle_rejects_corrupt_json_manifest(self):
+        key = Ed25519PrivateKey.generate()
+        seed_b64 = base64.b64encode(
+            key.private_bytes(
+                serialization.Encoding.Raw,
+                serialization.PrivateFormat.Raw,
+                serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "servers_meta.json"), "w", encoding="utf-8") as f:
+                f.write("{corrupt-json")
+            with open(os.path.join(tmp, "servers.json"), "w", encoding="utf-8") as f:
+                json.dump({"servers": []}, f)
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"MANIFEST_SIGNING_PRIVATE_KEY": seed_b64}, clear=False), \
+                 redirect_stderr(err):
+                rc = sign_manifest.main([tmp])
+            self.assertEqual(rc, 1)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "servers_meta.json.sig")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "servers.json.sig")))
 
     def test_pem_ed25519_key_signs_and_verifies(self):
         key = Ed25519PrivateKey.generate()

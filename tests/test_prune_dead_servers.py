@@ -195,6 +195,47 @@ class PruneDeadServersTests(unittest.TestCase):
             self.assertEqual(meta["servers"][-1]["ip"], "198.51.100.10")
             self.assertEqual([s["id"] for s in meta["servers"]], [s["id"] for s in full["servers"]])
 
+    def test_prune_rejects_path_traversal_and_manifest_parity_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=6)
+            outside_secret = os.path.join(tmp, "secret.ovpn")
+            with open(outside_secret, "w", encoding="utf-8") as f:
+                f.write("secret")
+            meta_path = os.path.join(in_dir, "servers_meta.json")
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+            meta["servers"][0]["config_path"] = "../secret.ovpn"
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f)
+
+            def fake_health(ip, port, proto, has_tls_key=False):
+                return (False, None) if ip == "198.51.100.15" else (True, 25)
+
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", side_effect=fake_health):
+                with self.assertRaises(ValueError):
+                    prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2500)
+            self.assertFalse(os.path.exists(out_dir))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=6)
+            full_path = os.path.join(in_dir, "servers.json")
+            with open(full_path, encoding="utf-8") as f:
+                full = json.load(f)
+            # Drop one live server from servers.json to simulate corrupt parity
+            full["servers"] = full["servers"][1:]
+            with open(full_path, "w", encoding="utf-8") as f:
+                json.dump(full, f)
+
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", side_effect=fake_health):
+                with self.assertRaises(ValueError):
+                    prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2500)
+            self.assertFalse(os.path.exists(out_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
+
