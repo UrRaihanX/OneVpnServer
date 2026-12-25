@@ -30,7 +30,7 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>51</h1>
+      <h1>50</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
@@ -40,13 +40,13 @@ A simple, community-driven collection of OpenVPN server configurations from mult
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>17</h1>
-      <sub>33.3% of total</sub>
+      <h1>19</h1>
+      <sub>38.0% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>34</h1>
-      <sub>66.7% of total</sub>
+      <h1>31</h1>
+      <sub>62.0% of total</sub>
     </td>
   </tr>
 </table>
@@ -60,21 +60,21 @@ The table below shows how the current server collection is distributed across co
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
 | 1 | 🇫🇷 France | **18** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇯🇵 Japan | **15** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱` |
-| 3 | 🇨🇦 Canada | **4** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 4 | 🇰🇷 South Korea | **4** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 5 | 🇳🇱 The Netherlands | **4** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 6 | 🇺🇸 United States | **4** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 7 | 🇰🇷 Korea Republic of | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 2 | 🇯🇵 Japan | **12** | `▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱` |
+| 3 | 🇰🇷 South Korea | **5** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 4 | 🇺🇸 United States | **5** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 5 | 🇨🇦 Canada | **4** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 6 | 🇳🇱 The Netherlands | **4** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 7 | 🇷🇺 Russia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 8 | 🇹🇭 Thailand | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 34 | 66.7% |
-| 🔵 **UDP** | 17 | 33.3% |
-| **Total** | **51** | **100%** |
+| 🟣 **TCP** | 31 | 62.0% |
+| 🔵 **UDP** | 19 | 38.0% |
+| **Total** | **50** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
