@@ -1922,7 +1922,16 @@ def run_end_to_end_checks(healthy_servers: list):
         print("VPN E2E checks skipped: no health-checked servers.")
         return healthy_servers
     if not install_openvpn_client():
-        print("VPN E2E checks skipped because the OpenVPN client is unavailable; continuing other sources.")
+        if E2E_REQUIRE_VERIFIED:
+            msg = (
+                "VPN E2E checks required (E2E_REQUIRE_VERIFIED=1), but OpenVPN client installation failed; "
+                "failing closed to refuse publishing unverified servers."
+            )
+            print(msg)
+            if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+                print(f"::error::{msg}")
+            return []
+        print("VPN E2E checks skipped because the OpenVPN client is unavailable; continuing unverified (E2E_REQUIRE_VERIFIED=0).")
         return healthy_servers
     grouped = {}
     for server in healthy_servers:

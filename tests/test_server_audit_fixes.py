@@ -407,6 +407,18 @@ class TimeBoundedE2ETests(unittest.TestCase):
         self.assertTrue(seen_slots.issubset({0, 1, 2, 3}))
         self.assertNotIn(None, seen_slots)
 
+    def test_e2e_fails_closed_when_openvpn_install_fails(self):
+        servers = [self._server("VPNGate", "tcp", i) for i in range(6)]
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1", "GITHUB_ACTIONS": "true"}, clear=False), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=False), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
+             redirect_stdout(stdout):
+            result = fetch_servers.run_end_to_end_checks(servers)
+        self.assertEqual(result, [])
+        self.assertIn("::error::", stdout.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
+
