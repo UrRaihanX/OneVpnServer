@@ -147,3 +147,76 @@ test("fetch handler rejects unauthorized Telegram webhook requests with 401", as
   const res = await worker.fetch(req, { TELEGRAM_WEBHOOK_SECRET: "expected-secret", TELEGRAM_CHAT_ID: "123" }, { waitUntil() {} });
   assert.equal(res.status, 401);
 });
+
+test("runAutoHealCheck enforces cooldown so persistent fail-closed outages do not spam every 5 minutes", async () => {
+  const nowMs = Date.UTC(2026, 11, 25, 12, 50, 0);
+  const staleMeta = { ...SAMPLE_META, last_updated_unix: Math.floor(nowMs / 1000) - 3600 };
+  const recentFailIso = new Date(nowMs - 4 * 60 * 1000).toISOString();
+  const prevFailIso = new Date(nowMs - 14 * 60 * 1000).toISOString();
+  const calls = [];
+  const fakeFetch = async (url) => {
+    calls.push(url);
+    if (url.includes("raw.githubusercontent.com")) {
+      return new Response(JSON.stringify(staleMeta), { status: 200 });
+    }
+    if (url.includes("/runs")) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            { id: 2, status: "completed", conclusion: "failure", updated_at: recentFailIso, html_url: "https://example/2" },
+            { id: 1, status: "completed", conclusion: "failure", updated_at: prevFailIso, html_url: "https://example/1" },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes("/dispatches") || url.includes("api.telegram.org")) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    throw new Error("unexpected URL " + url);
+  };
+  const env = {
+    GITHUB_PAT: "ghp_test",
+    TELEGRAM_BOT_TOKEN: "tok",
+    TELEGRAM_CHAT_ID: "123",
+    STALE_AUTO_HEAL_MINUTES: "45",
+  };
+  const res = await runAutoHealCheck(env, nowMs, fakeFetch);
+  assert.equal(res.action, "cooldown");
+  assert.equal(calls.some(u => u.includes("/dispatches")), false);
+  assert.equal(calls.some(u => u.includes("api.telegram.org")), false);
+});
+
+test("handleScheduledEvent skips duplicate dispatch when update or prune is already in_progress", async () => {
+  const dispatched = [];
+  const nowMs = Date.UTC(2026, 11, 25, 12, 5, 0);
+  const freshMeta = { ...SAMPLE_META, last_updated_unix: Math.floor(nowMs / 1000) - 120 };
+  const fakeFetch = async (url) => {
+    if (url.includes("raw.githubusercontent.com")) {
+      return new Response(JSON.stringify(freshMeta), { status: 200 });
+    }
+    if (url.includes("update.yml/runs")) {
+      return new Response(JSON.stringify({ workflow_runs: [{ id: 10, status: "in_progress" }] }), { status: 200 });
+    }
+    if (url.includes("/dispatches")) {
+      dispatched.push(url);
+      return new Response(null, { status: 204 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const env = { GITHUB_PAT: "ghp_test", STALE_AUTO_HEAL_MINUTES: "45" };
+  const r30 = await handleScheduledEvent("*/30 * * * *", env, fakeFetch, nowMs);
+  assert.equal(r30.action, "busy");
+  assert.equal(dispatched.length, 0);
+});
+
+test("fetch handler returns 400 on malformed JSON instead of 500", async () => {
+  const req = new Request("https://onevpn-ops.cloudsyncbot.workers.dev/telegram", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "expected-secret" },
+    body: "{not-valid-json",
+  });
+  const res = await worker.fetch(req, { TELEGRAM_WEBHOOK_SECRET: "expected-secret", TELEGRAM_CHAT_ID: "123" }, { waitUntil() {} });
+  assert.equal(res.status, 400);
+});
+

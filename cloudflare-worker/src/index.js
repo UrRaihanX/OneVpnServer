@@ -76,15 +76,23 @@ export async function dispatchWorkflow(env, workflowFile, fetchImpl = fetch) {
     return { ok: false, status: 0, error: "GITHUB_PAT not configured" };
   }
   const url = `${GITHUB_API}/repos/${repo}/actions/workflows/${workflowFile}/dispatches`;
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers: { ...githubHeaders(token), "Content-Type": "application/json" },
-    body: JSON.stringify({ ref }),
-  });
-  if (res.status === 204) {
-    return { ok: true, status: 204 };
+  try {
+    const res = await fetchImpl(url, {
+      method: "POST",
+      headers: { ...githubHeaders(token), "Content-Type": "application/json" },
+      body: JSON.stringify({ ref }),
+    });
+    if (res.status === 204) {
+      return { ok: true, status: 204 };
+    }
+    return { ok: false, status: res.status, error: `GitHub API returned HTTP ${res.status}` };
+  } catch (err) {
+    logError("github_dispatch_exception", {
+      workflowFile,
+      error: err instanceof Error ? err.name : "Error",
+    });
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
   }
-  return { ok: false, status: res.status, error: `GitHub API returned HTTP ${res.status}` };
 }
 
 export async function fetchLatestRuns(env, workflowFile, perPage = 3, fetchImpl = fetch) {
@@ -92,25 +100,40 @@ export async function fetchLatestRuns(env, workflowFile, perPage = 3, fetchImpl 
   const token = (env.GITHUB_PAT || "").trim();
   const headers = token ? githubHeaders(token) : { Accept: "application/vnd.github+json", "User-Agent": "onevpn-ops-worker/1.0" };
   const url = `${GITHUB_API}/repos/${repo}/actions/workflows/${workflowFile}/runs?per_page=${perPage}`;
-  const res = await fetchImpl(url, { headers });
-  if (!res.ok) {
-    return { ok: false, status: res.status, runs: [] };
+  try {
+    const res = await fetchImpl(url, { headers });
+    if (!res.ok) {
+      return { ok: false, status: res.status, runs: [] };
+    }
+    const data = await res.json();
+    return { ok: true, status: res.status, runs: Array.isArray(data.workflow_runs) ? data.workflow_runs : [] };
+  } catch (err) {
+    logError("github_runs_fetch_exception", {
+      workflowFile,
+      error: err instanceof Error ? err.name : "Error",
+    });
+    return { ok: false, status: 0, runs: [] };
   }
-  const data = await res.json();
-  return { ok: true, status: res.status, runs: Array.isArray(data.workflow_runs) ? data.workflow_runs : [] };
 }
 
 export async function fetchLiveMetadata(env, fetchImpl = fetch) {
   const repo = env.GITHUB_REPOSITORY || "UrRaihanX/OneVpnServer";
   const url = `https://raw.githubusercontent.com/${repo}/data/servers_meta.json?t=${Date.now()}`;
-  const res = await fetchImpl(url, {
-    headers: { "User-Agent": "onevpn-ops-worker/1.0", "Cache-Control": "no-cache" },
-  });
-  if (!res.ok) {
-    return { ok: false, status: res.status, meta: null };
+  try {
+    const res = await fetchImpl(url, {
+      headers: { "User-Agent": "onevpn-ops-worker/1.0", "Cache-Control": "no-cache" },
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, meta: null };
+    }
+    const meta = await res.json();
+    return { ok: true, status: res.status, meta };
+  } catch (err) {
+    logError("live_metadata_fetch_exception", {
+      error: err instanceof Error ? err.name : "Error",
+    });
+    return { ok: false, status: 0, meta: null };
   }
-  const meta = await res.json();
-  return { ok: true, status: res.status, meta };
 }
 
 export function formatStatusReport(meta, updateRuns, pruneRuns, nowMs = Date.now()) {
@@ -194,6 +217,7 @@ export function formatCountries(meta) {
 
 export async function runAutoHealCheck(env, nowMs = Date.now(), fetchImpl = fetch) {
   const staleLimitMin = Number(env.STALE_AUTO_HEAL_MINUTES || "45");
+  const staleCooldownMin = Number(env.STALE_HEAL_COOLDOWN_MINUTES || "25");
   const [metaRes, updateRunsRes] = await Promise.all([
     fetchLiveMetadata(env, fetchImpl),
     fetchLatestRuns(env, "update.yml", 2, fetchImpl),
@@ -210,12 +234,13 @@ export async function runAutoHealCheck(env, nowMs = Date.now(), fetchImpl = fetc
   const updatedUnix = metaRes.ok && metaRes.meta ? Number(metaRes.meta.last_updated_unix || 0) : 0;
   const ageMin = updatedUnix > 0 ? Math.round((nowMs / 1000 - updatedUnix) / 60) : 9999;
 
+  const latestAtMs = latestRun ? Date.parse(latestRun.updated_at || latestRun.created_at || "") : NaN;
+  const latestRunAgeMin = Number.isFinite(latestAtMs) ? Math.max(0, (nowMs - latestAtMs) / 60000) : Infinity;
+
   if (latestRun && latestRun.status === "completed" && latestRun.conclusion === "failure") {
-    const failedAtMs = Date.parse(latestRun.updated_at || latestRun.created_at || "");
-    const failedAgeMin = Number.isFinite(failedAtMs) ? (nowMs - failedAtMs) / 60000 : 9999;
     // Auto-retry once if the failure happened in the last 10 minutes and the previous run didn't also fail.
     const prevAlsoFailed = runs[1] && runs[1].conclusion === "failure";
-    if (failedAgeMin <= 10 && !prevAlsoFailed) {
+    if (latestRunAgeMin <= 10 && !prevAlsoFailed) {
       const dispatch = await dispatchWorkflow(env, "update.yml", fetchImpl);
       const msg = dispatch.ok
         ? `Auto-Heal: Latest update.yml failed (${latestRun.html_url}). Triggered automatic retry.`
@@ -226,6 +251,12 @@ export async function runAutoHealCheck(env, nowMs = Date.now(), fetchImpl = fetc
   }
 
   if (ageMin > staleLimitMin) {
+    if (latestRunAgeMin < staleCooldownMin) {
+      return {
+        action: "cooldown",
+        detail: `Data is ${ageMin} min old, but update.yml already ran ${Math.round(latestRunAgeMin)} min ago (cooldown ${staleCooldownMin} min).`,
+      };
+    }
     const dispatch = await dispatchWorkflow(env, "update.yml", fetchImpl);
     const msg = dispatch.ok
       ? `Auto-Heal: Data is ${ageMin} min old (limit ${staleLimitMin} min). Triggered update.yml.`
@@ -297,6 +328,12 @@ export async function handleScheduledEvent(cron, env, fetchImpl = fetch, nowMs =
   logInfo("cron_triggered", { cron });
 
   if (cron === "*/30 * * * *") {
+    const runsRes = await fetchLatestRuns(env, "update.yml", 2, fetchImpl);
+    const activeUpdate = (runsRes.runs || []).find(r => r.status === "in_progress" || r.status === "queued");
+    if (activeUpdate) {
+      logInfo("cron_update_skipped_busy", { runId: activeUpdate.id, status: activeUpdate.status });
+      return { cron, action: "busy", detail: `update.yml already ${activeUpdate.status}` };
+    }
     const res = await dispatchWorkflow(env, "update.yml", fetchImpl);
     logInfo("cron_update_dispatched", { ok: res.ok, status: res.status });
     if (!res.ok) {
@@ -316,6 +353,13 @@ export async function handleScheduledEvent(cron, env, fetchImpl = fetch, nowMs =
   logInfo("cron_auto_heal_checked", { action: heal.action });
   if (heal.action !== "healthy") {
     return { cron, action: heal.action, detail: heal.detail };
+  }
+
+  const pruneRunsRes = await fetchLatestRuns(env, "prune-dead-servers.yml", 2, fetchImpl);
+  const activePrune = (pruneRunsRes.runs || []).find(r => r.status === "in_progress" || r.status === "queued");
+  if (activePrune) {
+    logInfo("cron_prune_skipped_busy", { runId: activePrune.id, status: activePrune.status });
+    return { cron, action: "busy", detail: `prune-dead-servers.yml already ${activePrune.status}` };
   }
 
   const pruneRes = await dispatchWorkflow(env, "prune-dead-servers.yml", fetchImpl);
@@ -343,7 +387,13 @@ export default {
           return Response.json({ error: "Unauthorized" }, { status: 401 });
         }
 
-        const update = await request.json();
+        let update;
+        try {
+          update = await request.json();
+        } catch {
+          logError("telegram_webhook_invalid_json");
+          return Response.json({ error: "Invalid JSON payload" }, { status: 400 });
+        }
         const message = update && (update.message || update.edited_message);
         const chatId = message && message.chat && message.chat.id;
         const text = message && message.text;
@@ -359,8 +409,14 @@ export default {
         }
 
         ctx.waitUntil((async () => {
-          const reply = await handleTelegramCommand(text, env);
-          await sendTelegram(env, reply);
+          try {
+            const reply = await handleTelegramCommand(text, env);
+            await sendTelegram(env, reply);
+          } catch (err) {
+            logError("telegram_command_unhandled_error", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         })());
 
         return Response.json({ ok: true });
