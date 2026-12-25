@@ -33,7 +33,7 @@ def _write_github_output(pairs: dict[str, str]) -> None:
             f.write(f"{key}={value}\n")
 
 
-def _probe_published_server(server: dict, now_unix: int) -> tuple[str, bool, int | None, str]:
+def _probe_published_server(server: dict, now_unix: int) -> tuple[str, bool, dict | None, str]:
     sid = str(server.get("id") or "")
     ip = str(server.get("ip") or "")
     port = int(server.get("port") or 0)
@@ -44,12 +44,41 @@ def _probe_published_server(server: dict, now_unix: int) -> tuple[str, bool, int
 
     client_ping = server.get("client_ping") or {}
     has_tls_key = bool(client_ping.get("has_tls_key", False))
-    alive, ping_ms = fetch_servers.check_server_health(ip, port, proto, has_tls_key=has_tls_key)
-    if not alive or ping_ms is None:
+    quality = fetch_servers.measure_endpoint_quality(ip, port, proto, has_tls_key=has_tls_key)
+    ping_ms = quality.get("ping_ms")
+    if not quality.get("alive") or ping_ms is None:
         return sid, False, None, "unreachable"
     if ping_ms > fetch_servers.MAX_PING_MS:
-        return sid, False, ping_ms, "high_ping"
-    return sid, True, ping_ms, "ok"
+        return sid, False, quality, "high_ping"
+    return sid, True, quality, "ok"
+
+
+def record_pruned_downtime(history_data: dict, removed_ids: list[str], now_unix: int) -> dict:
+    """Record mid-interval downtime ('0') in history.json for pruned servers while preserving geo_cache."""
+    base = dict(history_data) if isinstance(history_data, dict) else {}
+    window = max(1, int(base.get("max_window") or fetch_servers.HISTORY_MAX_RUNS))
+    last_updated = int(base.get("last_updated_unix", 0) or 0)
+    servers_map = dict(base.get("servers", {})) if isinstance(base.get("servers"), dict) else {}
+
+    for sid in removed_ids:
+        if not sid:
+            continue
+        entry = dict(servers_map.get(sid, {})) if isinstance(servers_map.get(sid), dict) else {}
+        old_hist = "".join(ch for ch in str(entry.get("h", "")) if ch in {"0", "1"})
+        last_down = int(entry.get("last_down_unix", 0) or 0)
+        already_marked = last_updated > 0 and last_down > last_updated and old_hist.endswith("0")
+        new_hist = old_hist[-window:] if already_marked else (old_hist + "0")[-window:]
+        if "1" in new_hist:
+            entry["h"] = new_hist
+            entry["last_seen_unix"] = int(entry.get("last_seen_unix", 0) or 0)
+            entry["last_down_unix"] = now_unix
+            servers_map[sid] = entry
+        elif sid in servers_map:
+            del servers_map[sid]
+
+    base["max_window"] = window
+    base["servers"] = servers_map
+    return base
 
 
 def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None) -> dict:
@@ -80,29 +109,40 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
     with ThreadPoolExecutor(max_workers=PRUNE_MAX_WORKERS) as executor:
         futures = [executor.submit(_probe_published_server, srv, now) for srv in meta_servers]
         for fut in futures:
-            sid, ok, ping_ms, reason = fut.result()
-            results[sid] = (ok, ping_ms, reason)
+            sid, ok, quality, reason = fut.result()
+            results[sid] = (ok, quality, reason)
 
     kept_meta = []
     kept_full = []
     removed_ids = []
     for srv in meta_servers:
         sid = str(srv.get("id") or "")
-        ok, ping_ms, _ = results.get(sid, (False, None, "missing"))
+        ok, quality, _ = results.get(sid, (False, None, "missing"))
         if not ok:
             removed_ids.append(sid)
             continue
         updated_meta = dict(srv)
-        if ping_ms is not None:
-            updated_meta["ping_ms"] = ping_ms
+        if quality is not None:
+            if quality.get("ping_ms") is not None:
+                updated_meta["ping_ms"] = quality["ping_ms"]
+            if quality.get("jitter_ms") is not None:
+                updated_meta["jitter_ms"] = quality["jitter_ms"]
+            if quality.get("packet_loss_percent") is not None:
+                updated_meta["packet_loss_percent"] = quality["packet_loss_percent"]
         updated_meta["last_verified_unix"] = now
+        updated_meta["score"] = fetch_servers.compute_server_score(updated_meta)
         kept_meta.append(updated_meta)
 
         orig_full = full_by_id.get(sid)
         if orig_full is not None:
             updated_full = dict(orig_full)
             updated_full["ping_ms"] = updated_meta["ping_ms"]
+            if "jitter_ms" in updated_meta:
+                updated_full["jitter_ms"] = updated_meta["jitter_ms"]
+            if "packet_loss_percent" in updated_meta:
+                updated_full["packet_loss_percent"] = updated_meta["packet_loss_percent"]
             updated_full["last_verified_unix"] = now
+            updated_full["score"] = updated_meta["score"]
             kept_full.append(updated_full)
 
     if not removed_ids:
@@ -156,7 +196,14 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
         with open(os.path.join(staging_dir, "servers.json"), "w", encoding="utf-8") as f:
             json.dump(new_full, f, separators=(",", ":"), ensure_ascii=False)
         if os.path.isfile(history_path):
-            shutil.copy2(history_path, os.path.join(staging_dir, "history.json"))
+            try:
+                with open(history_path, encoding="utf-8") as hf:
+                    raw_hist = json.load(hf)
+                updated_hist = record_pruned_downtime(raw_hist, removed_ids, now)
+                with open(os.path.join(staging_dir, "history.json"), "w", encoding="utf-8") as hf:
+                    json.dump(updated_hist, hf, separators=(",", ":"), ensure_ascii=False)
+            except Exception:
+                shutil.copy2(history_path, os.path.join(staging_dir, "history.json"))
 
         if os.path.exists(output_dir):
             backup_dir = output_dir + ".backup-" + str(os.getpid())

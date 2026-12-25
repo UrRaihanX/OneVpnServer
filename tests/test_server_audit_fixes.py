@@ -267,7 +267,10 @@ class WorkflowConfigurationTests(unittest.TestCase):
     def test_update_workflow_uses_sign_manifest_and_dashboard_scripts(self):
         with open(os.path.join(REPO_ROOT, ".github/workflows/update.yml"), encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("cron: '17,47 * * * *'", content)
+        self.assertIn("cron: '17 */2 * * *'", content)
+        self.assertIn("id: schedule_guard", content)
+        self.assertIn("paths-ignore:", content)
+        self.assertIn("'README.md'", content)
         self.assertIn("python3 sign_manifest.py dist", content)
         self.assertNotIn("publishing unsigned manifests", content)
         self.assertIn("servers_meta.json.sig servers.json.sig", content)
@@ -275,6 +278,10 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("git show FETCH_HEAD:history.json", content)
         self.assertNotIn("git show origin/data:", content)
         self.assertIn("always() && (needs.collect.result == 'failure' || needs.publish.result == 'failure')", content)
+        with open(os.path.join(REPO_ROOT, ".github/workflows/validate.yml"), encoding="utf-8") as vf:
+            vcontent = vf.read()
+        self.assertIn("paths-ignore:", vcontent)
+        self.assertIn("'README.md'", vcontent)
 
     def test_readme_workflow_has_no_broken_data_branch_push_trigger(self):
         with open(os.path.join(REPO_ROOT, ".github/workflows/update-readme-dashboard.yml"), encoding="utf-8") as f:

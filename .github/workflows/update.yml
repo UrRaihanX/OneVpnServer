@@ -3,9 +3,12 @@ name: Update OneVPN Servers
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - '**.md'
   schedule:
-    # Off-peak minutes (:17 and :47) reduce GitHub Actions scheduler contention vs :00/:30.
-    - cron: '17,47 * * * *'
+    # Backup-only fallback every 2 hours; primary */30 trigger is Cloudflare Worker onevpn-ops.
+    - cron: '17 */2 * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -28,22 +31,46 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Skip backup schedule when data branch is already fresh
+        id: schedule_guard
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git fetch origin data --depth=1 2>/dev/null && git show FETCH_HEAD:servers_meta.json > /tmp/sched_meta.json 2>/dev/null; then
+            AGE_SEC=$(python3 -c 'import json, time; d=json.load(open("/tmp/sched_meta.json")); print(max(0, int(time.time()) - int(d.get("last_updated_unix", 0))))' 2>/dev/null || echo 999999)
+            if [ "${AGE_SEC}" -lt 2700 ]; then
+              echo "Data branch is fresh (${AGE_SEC}s old); skipping duplicate scheduled full update."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python
+        if: steps.schedule_guard.outputs.should_run == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
           cache: 'pip'
 
       - name: Install dependencies
+        if: steps.schedule_guard.outputs.should_run == 'true'
         run: pip install -r requirements.txt
 
       - name: Validate Python syntax
+        if: steps.schedule_guard.outputs.should_run == 'true'
         run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py prune_dead_servers.py
 
       - name: Run unit tests
+        if: steps.schedule_guard.outputs.should_run == 'true'
         run: python -m unittest discover -s tests -v
 
       - name: Load previous uptime history
+        if: steps.schedule_guard.outputs.should_run == 'true'
         run: |
           if git fetch origin data --depth=1 2>/dev/null && git show FETCH_HEAD:history.json > prev_history.json 2>/dev/null; then
             echo "Loaded previous history.json from data branch."
@@ -53,6 +80,7 @@ jobs:
           fi
 
       - name: Fetch and Check VPN Servers
+        if: steps.schedule_guard.outputs.should_run == 'true'
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           OUTPUT_DIR: dist
@@ -62,6 +90,7 @@ jobs:
 
       - name: Check generated bundle
         id: check_bundle
+        if: steps.schedule_guard.outputs.should_run == 'true'
         run: |
           if [ -f dist/servers_meta.json ] && [ -f dist/servers.json ] && [ -d dist/configs ]; then
             echo "has_bundle=true" >> "$GITHUB_OUTPUT"
@@ -179,24 +208,31 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
-            git fetch origin main --depth=1
-          git checkout -B main FETCH_HEAD
-          python3 update_readme_dashboard.py dist/servers_meta.json README.md
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          if git diff --cached --quiet; then
-            echo "README dashboard is already up to date."
-            exit 0
-          fi
-          git commit -m "chore: sync README dashboard with latest server data"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
-            git push origin HEAD:main
+          for attempt in 1 2 3; do
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+              git fetch origin main --depth=1
+            git checkout -B main FETCH_HEAD
+            python3 update_readme_dashboard.py dist/servers_meta.json README.md
+            git add README.md
+            if git diff --cached --quiet; then
+              echo "README dashboard is already up to date."
+              exit 0
+            fi
+            git commit -m "chore: sync README dashboard with latest server data"
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+              git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "README push race on attempt ${attempt}; retrying..."
+            sleep 2
+          done
+          exit 1
 
   notify-failure:
     needs: [collect, publish]

@@ -141,7 +141,7 @@ class GeoEnrichmentTests(unittest.TestCase):
         with mock.patch.object(fetch_servers.requests, "post",
                                return_value=self.ok_response([self.row("203.0.113.5")])), \
              mock.patch.object(fetch_servers.time, "sleep"):
-            fetch_servers.enrich_with_geoip([s])
+            fetch_servers.enrich_with_geoip([s], provider="ip-api")
         self.assertEqual((s["city"], s["region_name"], s["timezone"]), ("Chiyoda", "Tokyo", "Asia/Tokyo"))
         self.assertIs(s["proxy"], True)
         self.assertIs(s["hosting"], True)
@@ -154,7 +154,7 @@ class GeoEnrichmentTests(unittest.TestCase):
         rows = [self.row("203.0.113.2", city="B"), self.row("203.0.113.1", city="A")]
         with mock.patch.object(fetch_servers.requests, "post", return_value=self.ok_response(rows)), \
              mock.patch.object(fetch_servers.time, "sleep"):
-            fetch_servers.enrich_with_geoip([a, b])
+            fetch_servers.enrich_with_geoip([a, b], provider="ip-api")
         self.assertEqual((a["city"], b["city"]), ("A", "B"))
 
     def test_failed_row_stays_unknown_not_faked(self):
@@ -162,7 +162,7 @@ class GeoEnrichmentTests(unittest.TestCase):
         rows = [{"status": "fail", "message": "private range", "query": "10.0.0.1"}]
         with mock.patch.object(fetch_servers.requests, "post", return_value=self.ok_response(rows)), \
              mock.patch.object(fetch_servers.time, "sleep"):
-            fetch_servers.enrich_with_geoip([s])
+            fetch_servers.enrich_with_geoip([s], provider="ip-api")
         self.assertIsNone(s["city"])
         self.assertFalse(s["geo_ok"])
 
@@ -172,21 +172,117 @@ class GeoEnrichmentTests(unittest.TestCase):
         with mock.patch.object(fetch_servers.requests, "post",
                                side_effect=[limited, self.ok_response([self.row("203.0.113.5")])]) as post, \
              mock.patch.object(fetch_servers.time, "sleep") as sleep:
-            fetch_servers.enrich_with_geoip([s])
+            fetch_servers.enrich_with_geoip([s], provider="ip-api")
         self.assertEqual(post.call_count, 2)
         sleep.assert_any_call(4)
         self.assertTrue(s["geo_ok"])
 
     def test_batches_are_spaced_under_rate_limit(self):
         servers = [self.server(f"203.0.113.{i}") for i in range(1, 4)]
-        rows = lambda batch: [self.row(x["ip"]) for x in batch]
         with mock.patch.object(fetch_servers, "GEO_BATCH_SIZE", 1), \
              mock.patch.object(fetch_servers.requests, "post",
                                side_effect=[self.ok_response([self.row(x["ip"])]) for x in servers]), \
              mock.patch.object(fetch_servers.time, "sleep") as sleep:
-            fetch_servers.enrich_with_geoip(servers)
+            fetch_servers.enrich_with_geoip(servers, provider="ip-api")
         self.assertGreaterEqual(sleep.call_count, 2)
         self.assertTrue(all(x["geo_ok"] for x in servers))
+
+    def test_default_https_geoip_and_7day_cache_and_fallback(self):
+        self.assertEqual(fetch_servers.GEO_PROVIDER, "https")
+        s1 = self.server("93.184.216.34")
+        ipwho_resp = mock.Mock(status_code=200)
+        ipwho_resp.json.return_value = {
+            "ip": "93.184.216.34",
+            "success": True,
+            "continent": "North America",
+            "continent_code": "NA",
+            "country": "Canada",
+            "country_code": "CA",
+            "region": "Quebec",
+            "region_code": "QC",
+            "city": "Montreal",
+            "latitude": 45.5,
+            "longitude": -73.58,
+            "connection": {"asn": 7765, "org": "Koumbit", "isp": "Koumbit", "type": "hosting"},
+            "timezone": {"id": "America/Toronto", "offset": -18000},
+        }
+        with mock.patch.object(fetch_servers.requests, "get", return_value=ipwho_resp) as https_get, \
+             mock.patch.object(fetch_servers.requests, "post") as http_post:
+            cache = fetch_servers.enrich_with_geoip([s1], now_unix=1000)
+        http_post.assert_not_called()
+        https_get.assert_called_once()
+        self.assertTrue(https_get.call_args[0][0].startswith("https://"))
+        self.assertEqual((s1["country"], s1["city"], s1["geo_source"]), ("Canada", "Montreal", "ipwho.is"))
+        self.assertIs(s1["hosting"], True)
+        self.assertEqual(s1["asn"], "AS7765 Koumbit")
+
+        # Second run hits 7-day cache with zero network requests
+        s1_cached = self.server("93.184.216.34")
+        with mock.patch.object(fetch_servers.requests, "get") as https_get2:
+            fetch_servers.enrich_with_geoip([s1_cached], geo_cache=cache, now_unix=2000)
+        https_get2.assert_not_called()
+        self.assertEqual(s1_cached["city"], "Montreal")
+        self.assertTrue(s1_cached["geo_ok"])
+
+        # HTTPS fallback to freeipapi.com when ipwho.is fails
+        s2 = self.server("1.1.1.1")
+        fail_resp = mock.Mock(status_code=503)
+        fallback_resp = mock.Mock(status_code=200)
+        fallback_resp.json.return_value = {
+            "ipAddress": "1.1.1.1",
+            "countryName": "Australia",
+            "countryCode": "AU",
+            "continent": "Oceania",
+            "continentCode": "OC",
+            "regionCode": "QLD",
+            "regionName": "Queensland",
+            "cityName": "Brisbane",
+            "latitude": -27.47,
+            "longitude": 153.02,
+            "timeZones": ["Australia/Brisbane"],
+            "asn": 13335,
+            "asnOrganization": "Cloudflare",
+            "isProxy": False,
+        }
+        with mock.patch.object(fetch_servers.requests, "get", side_effect=[fail_resp, fallback_resp]) as https_fb:
+            fetch_servers.enrich_with_geoip([s2], now_unix=3000)
+        self.assertEqual(https_fb.call_count, 2)
+        self.assertTrue(all(c[0][0].startswith("https://") for c in https_fb.call_args_list))
+        self.assertEqual((s2["country"], s2["city"], s2["geo_source"]), ("Australia", "Brisbane", "freeipapi.com"))
+
+    def test_multi_sample_quality_and_openvpn_telemetry_helpers(self):
+        # 3 samples: 20ms, fail, 40ms -> median 40ms (sorted [20, 40] idx 1) or jitter 20.0, loss 33.3%
+        with mock.patch.object(
+            fetch_servers,
+            "check_server_health",
+            side_effect=[(True, 20), (False, None), (True, 50)],
+        ) as probe:
+            q = fetch_servers.measure_endpoint_quality("93.184.216.34", 1194, "udp", samples=3)
+        self.assertEqual(probe.call_count, 3)
+        self.assertTrue(q["alive"])
+        self.assertEqual(q["jitter_ms"], 30.0)
+        self.assertEqual(q["packet_loss_percent"], 33.3)
+
+        # Dead endpoint fast-fails on first sample
+        with mock.patch.object(fetch_servers, "check_server_health", return_value=(False, None)) as dead_probe:
+            q_dead = fetch_servers.measure_endpoint_quality("93.184.216.34", 1194, "udp", samples=3)
+        self.assertEqual(dead_probe.call_count, 1)
+        self.assertFalse(q_dead["alive"])
+        self.assertEqual(q_dead["packet_loss_percent"], 100.0)
+
+        log_sample = (
+            "2026-12-25 04:00:01 Control Channel: TLSv1.3, cipher TLSv1.3 TLS_AES_256_GCM_SHA384\n"
+            "2026-12-25 04:00:01 Outgoing Data Channel: Cipher 'AES-256-GCM' initialized with 256 bit key\n"
+        )
+        tls = fetch_servers.parse_openvpn_log_telemetry(log_sample)
+        self.assertEqual(tls["tls_version"], "TLSv1.3")
+        self.assertEqual(tls["tls_cipher"], "TLS_AES_256_GCM_SHA384")
+        self.assertEqual(tls["data_cipher"], "AES-256-GCM")
+
+        patched = fetch_servers.patch_ovpn_config("client\ndev tun\nremote 93.184.216.34 1194\n", False)
+        leaks = fetch_servers.inspect_profile_leak_protection(patched)
+        self.assertTrue(leaks["dns_leak_protected"])
+        self.assertTrue(leaks["ipv6_leak_protected"])
 
     def test_process_server_has_null_geo_defaults(self):
         item = {"ip": "203.0.113.5", "port": 1194, "protocol": "udp", "country": "X",
@@ -196,6 +292,8 @@ class GeoEnrichmentTests(unittest.TestCase):
         for key in ("city", "region_name", "timezone", "mobile", "proxy", "hosting"):
             self.assertIsNone(rec[key])
         self.assertFalse(rec["geo_ok"])
+        self.assertEqual(rec["jitter_ms"], 0.0)
+        self.assertEqual(rec["packet_loss_percent"], 0.0)
 
 
 class SecurityHardeningTests(unittest.TestCase):
