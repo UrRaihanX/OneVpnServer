@@ -85,6 +85,29 @@ class ProviderPublishingTests(unittest.TestCase):
           {"ovpn_text":profile,"source":"VPNGate"}])
         self.assertEqual(next(iter(unique.values()))["source"],"VPNGate")
 
+    def test_dedup_prefers_non_expired_cert_and_higher_speed(self):
+        from tests.test_phase2_features import _make_self_signed_cert_pem
+        expired_pem = _make_self_signed_cert_pem(-3)
+        valid_pem = _make_self_signed_cert_pem(90)
+        expired_vpngate = {
+            "ovpn_text": f"client\ndev tun\nremote 198.51.100.1 1194 udp\n<cert>\n{expired_pem}</cert>\n",
+            "source": "VPNGate",
+            "speed_mbps": 100.0,
+        }
+        valid_vpngate_slow = {
+            "ovpn_text": f"client\ndev tun\nremote 198.51.100.1 1194 udp\n<cert>\n{valid_pem}</cert>\n",
+            "source": "VPNGate",
+            "speed_mbps": 5.0,
+        }
+        valid_vpngate_fast = {
+            "ovpn_text": f"client\ndev tun\nremote 198.51.100.1 1194 udp\n<cert>\n{valid_pem}</cert>\n",
+            "source": "VPNGate",
+            "speed_mbps": 45.0,
+        }
+        unique = fetch_servers.deduplicate_candidates([expired_vpngate, valid_vpngate_slow, valid_vpngate_fast])
+        chosen = next(iter(unique.values()))
+        self.assertEqual(chosen["speed_mbps"], 45.0)
+
     def test_profile_patch_preserves_inline_keys(self):
         profile="client\ndev tun\n<ca>\nCA\n</ca>\n<cert>\nCERT\n</cert>\n<key>\nKEY\n</key>\n"
         patched=fetch_servers.patch_ovpn_config(profile,False)
@@ -239,6 +262,37 @@ class GeoEnrichmentTests(unittest.TestCase):
             (s_fb["proxy"], s_fb["hosting"], s_fb["mobile"], s_fb["geo_source"]),
             (True, True, False, "ip-api.com"),
         )
+
+        # If both ip-api batch AND ip-api single fail (e.g. ip-api.com down/blocked), default mode cascades to HTTPS.
+        s_https_cascade = self.server("93.184.216.34")
+        ipapi_down = mock.Mock(status_code=503, headers={})
+        ipwho_cascade = mock.Mock(status_code=200)
+        ipwho_cascade.json.return_value = {
+            "ip": "93.184.216.34",
+            "success": True,
+            "continent": "North America",
+            "continent_code": "NA",
+            "country": "Canada",
+            "country_code": "CA",
+            "region": "Quebec",
+            "region_code": "QC",
+            "city": "Montreal",
+            "latitude": 45.5,
+            "longitude": -73.58,
+            "connection": {"asn": 7765, "org": "Koumbit", "isp": "Koumbit", "type": "hosting"},
+            "timezone": {"id": "America/Toronto", "offset": -18000},
+        }
+        with mock.patch.object(fetch_servers, "post_geo_batch", return_value=(None, {})), \
+             mock.patch.object(
+                 fetch_servers.requests,
+                 "get",
+                 side_effect=lambda url, **kw: ipwho_cascade if url.startswith("https://") else ipapi_down,
+             ), \
+             mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([s_https_cascade], now_unix=950, provider="ip-api")
+        self.assertTrue(s_https_cascade["geo_ok"])
+        self.assertEqual(s_https_cascade["geo_source"], "ipwho.is")
+        self.assertEqual(s_https_cascade["city"], "Montreal")
 
         # fetch_ipapi_single retries once on HTTP 429 using X-Ttl + 1 seconds.
         single_429 = mock.Mock(status_code=429, headers={"X-Ttl": "2"})

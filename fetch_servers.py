@@ -759,6 +759,18 @@ def enrich_with_geoip(
 
             if _header_int(headers, "X-Rl", 1) <= 0:
                 time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
+
+        still_unresolved = [
+            srv for srv in uncached_servers
+            if not srv.get("geo_ok") and is_public_ipv4(srv.get("ip", ""))
+        ]
+        if still_unresolved:
+            print(
+                f"GeoIP ip-api left {len(still_unresolved)} public IP server(s) unresolved; "
+                "cascading to encrypted HTTPS fallback."
+            )
+            _resolve_via_https(still_unresolved)
+            failed = sum(1 for srv in uncached_servers if not srv.get("geo_ok"))
     else:
         failed += _resolve_via_https(uncached_servers)
 
@@ -2769,27 +2781,66 @@ def write_output_bundle(healthy_servers: list, output_dir: str, history_state: d
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def pre_resolve_candidate_hosts(raw_candidates) -> None:
+    """Resolve unique non-IPv4 candidate hostnames concurrently so dead domains cannot block sequentially."""
+    pending_hosts = set()
+    for item in raw_candidates:
+        ovpn_text = item.get("ovpn_text", "") if isinstance(item, dict) else ""
+        match = REMOTE_RE.search(ovpn_text)
+        if not match:
+            continue
+        raw_host = match.group(1).strip()
+        if not raw_host or is_valid_ipv4(raw_host):
+            continue
+        with _dns_lock:
+            cached = raw_host in _dns_cache
+        if not cached:
+            pending_hosts.add(raw_host)
+
+    if len(pending_hosts) > 1:
+        workers = max(1, min(MAX_WORKERS, len(pending_hosts)))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            list(executor.map(resolve_host, sorted(pending_hosts)))
+
+
+def _candidate_dedup_rank(item: dict, source_priority: dict, now_unix: int) -> tuple:
+    ovpn_text = item.get("ovpn_text", "")
+    cert_info = extract_ovpn_cert_expiry(ovpn_text)
+    expiry = cert_info.get("cert_not_after_unix")
+    is_expired = 1 if (expiry is not None and expiry <= now_unix) else 0
+    is_tap = 1 if re.search(r"(?im)^\s*(?:--)?dev(?:-type)?\s+tap\b", ovpn_text) else 0
+    prio = source_priority.get(str(item.get("source", "")).lower(), 99)
+    try:
+        speed = float(item.get("speed_mbps", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        speed = 0.0
+    return (is_expired, is_tap, prio, -speed)
+
+
 def deduplicate_candidates(raw_candidates):
-    """Keep one record per endpoint, preferring first-party approved providers."""
+    """Keep one record per endpoint, preferring valid certificates, approved providers, and higher throughput."""
+    pre_resolve_candidate_hosts(raw_candidates)
     source_priority = {"vpngate": 0, "riseup": 1}
+    now_unix = int(time.time())
     unique_map = {}
+    rank_map = {}
     for item in raw_candidates:
         ip, port, proto, has_tls_key = extract_server_endpoint(item["ovpn_text"])
         if not ip:
             continue
         key = (ip, port, proto)
-        item.update({
-            "ip": ip,
-            "port": port,
-            "protocol": proto,
-            "has_tls_key": has_tls_key,
-            "ovpn_text": pin_remote_ip(item["ovpn_text"], ip, port),
-        })
-        previous = unique_map.get(key)
-        priority = source_priority.get(str(item.get("source", "")).lower(), 99)
-        old_priority = source_priority.get(str(previous.get("source", "")).lower(), 100) if previous else 100
-        if previous is None or priority < old_priority:
+        rank = _candidate_dedup_rank(item, source_priority, now_unix)
+        old_rank = rank_map.get(key)
+        if old_rank is None or rank < old_rank:
+            item.update({
+                "ip": ip,
+                "port": port,
+                "protocol": proto,
+                "has_tls_key": has_tls_key,
+                "ovpn_text": pin_remote_ip(item["ovpn_text"], ip, port),
+            })
             unique_map[key] = item
+            rank_map[key] = rank
     return unique_map
 
 
@@ -2800,6 +2851,7 @@ def main():
     prev_history = load_uptime_history(history_path)
     prev_meta = load_previous_snapshot_meta(prev_meta_path)
 
+    # Step 2: Scrape approved first-party providers independently.
     raw_candidates = []
     source_fetchers = [
         ("VPNGate", fetch_vpngate),
@@ -2808,7 +2860,6 @@ def main():
     for source_name, fetcher in source_fetchers:
         try:
             fetched = fetcher()
-            accepted = []
             for candidate in fetched:
                 raw_text = candidate.get("ovpn_text", "")
                 candidate["requires_auth"] = bool(candidate.get("requires_auth", re.search(
@@ -2816,22 +2867,26 @@ def main():
                 )))
                 candidate.setdefault("username", "")
                 candidate.setdefault("password", "")
-                try:
-                    candidate["ovpn_text"] = patch_ovpn_config(
-                        raw_text, candidate["requires_auth"]
-                    )
-                except ValueError:
-                    continue
-                accepted.append(candidate)
-            raw_candidates.extend(accepted)
-            print(f"{source_name}: source completed with {len(accepted)} profiles")
+            raw_candidates.extend(fetched)
+            print(f"{source_name}: source completed with {len(fetched)} profiles")
         except Exception as exc:
             print(f"{source_name} source failed independently: {exc}")
 
     raw_counts = Counter(item["source"] for item in raw_candidates)
     print(f"Fetched raw candidates by source: {dict(raw_counts)}")
 
-    unique_map = deduplicate_candidates(raw_candidates)
+    # Step 3: Concurrent DNS pre-resolution and cert/speed-aware deduplication.
+    deduped_map = deduplicate_candidates(raw_candidates)
+
+    # Step 4: Strict OpenVPN allowlist sanitization & IP pinning only on unique surviving endpoints.
+    unique_map = {}
+    for key, candidate in deduped_map.items():
+        try:
+            patched = patch_ovpn_config(candidate["ovpn_text"], candidate["requires_auth"])
+            candidate["ovpn_text"] = pin_remote_ip(patched, candidate["ip"], candidate["port"])
+            unique_map[key] = candidate
+        except ValueError:
+            continue
 
     print(f"Checking health for {len(unique_map)} unique endpoints (TCP + UDP)...")
     healthy_servers = []
