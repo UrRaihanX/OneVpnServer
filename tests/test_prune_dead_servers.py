@@ -93,6 +93,25 @@ class PruneDeadServersTests(unittest.TestCase):
             self.assertEqual(summary["remaining_count"], 0)
             self.assertFalse(os.path.exists(out_dir))
 
+    def test_prune_blocks_sudden_mass_drop_above_min_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            # 20 live servers, 14 suddenly time out leaving 6 (>= MIN_SERVERS_THRESHOLD=5, but 70% sudden drop)
+            self._make_snapshot(in_dir, count=20)
+            survivors = {f"198.51.100.{10 + i}" for i in range(6)}
+            with mock.patch.object(
+                prune_dead_servers.fetch_servers,
+                "check_server_health",
+                side_effect=lambda ip, port, proto, has_tls_key=False: ((True, 30) if ip in survivors else (False, None)),
+            ):
+                summary = prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2000)
+            self.assertFalse(summary["needs_publish"])
+            self.assertTrue(summary["needs_full_refresh"])
+            self.assertEqual(summary["remaining_count"], 6)
+            self.assertFalse(os.path.exists(out_dir))
+
+
     def test_prune_workflow_fails_closed_on_unexpected_error(self):
         wf_path = os.path.join(os.path.dirname(__file__), "..", ".github", "workflows", "prune-dead-servers.yml")
         with open(wf_path, encoding="utf-8") as f:

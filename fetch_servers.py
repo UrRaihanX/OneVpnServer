@@ -2,6 +2,7 @@ import os
 import re
 import csv
 import json
+import math
 import time
 import shutil
 import socket
@@ -25,6 +26,10 @@ HEALTH_CHECK_TIMEOUT = float(os.environ.get("HEALTH_CHECK_TIMEOUT", "2.0"))
 HEALTH_PROBE_SAMPLES = int(os.environ.get("HEALTH_PROBE_SAMPLES", "3"))
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "30"))
 MIN_SERVERS_THRESHOLD = int(os.environ.get("MIN_SERVERS_THRESHOLD", "5"))
+MIN_SERVER_RETENTION_RATIO = float(os.environ.get("MIN_SERVER_RETENTION_RATIO", "0.45"))
+PROVIDER_WIPEOUT_MIN_PREV = int(os.environ.get("PROVIDER_WIPEOUT_MIN_PREV", "5"))
+DROP_GUARD_MAX_STALE_SECONDS = int(os.environ.get("DROP_GUARD_MAX_STALE_SECONDS", "10800"))
+ALLOW_LARGE_SERVER_DROP = os.environ.get("ALLOW_LARGE_SERVER_DROP", "0").strip().lower() in {"1", "true", "yes"}
 MAX_PING_MS = int(os.environ.get("MAX_PING_MS", "800"))
 E2E_MAX_WORKERS = int(os.environ.get("E2E_MAX_WORKERS", "10"))
 E2E_TIME_BUDGET_SECONDS = float(os.environ.get("E2E_TIME_BUDGET_SECONDS", "360"))
@@ -40,6 +45,7 @@ E2E_SPEEDTEST_UP_BYTES = int(os.environ.get("E2E_SPEEDTEST_UP_BYTES", "262144"))
 E2E_SPEEDTEST_TIMEOUT_SECONDS = int(os.environ.get("E2E_SPEEDTEST_TIMEOUT_SECONDS", "10"))
 _E2E_THREAD_LOCAL = threading.local()
 HISTORY_INPUT_PATH = os.environ.get("HISTORY_INPUT_PATH", "")
+PREV_META_PATH = os.environ.get("PREV_META_PATH", "")
 HISTORY_MAX_RUNS = int(os.environ.get("HISTORY_MAX_RUNS", "48"))
 MIN_HISTORY_SAMPLE_INTERVAL_SECONDS = int(os.environ.get("MIN_HISTORY_SAMPLE_INTERVAL_SECONDS", "900"))
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "dist")
@@ -2196,6 +2202,98 @@ def load_uptime_history(path: str) -> dict:
         return empty
 
 
+def load_previous_snapshot_meta(path: str) -> dict:
+    """Load previous published servers_meta.json snapshot for fleet-drop comparison."""
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("servers"), list):
+            return {}
+        return data
+    except Exception:
+        return {}
+
+
+def _infer_source_from_id(server_id: str) -> str:
+    sid = str(server_id or "").strip().lower()
+    if sid.startswith("riseup_"):
+        return "riseup"
+    return "vpngate"
+
+
+def check_fleet_drop_safety(
+    publishable_servers: list,
+    prev_meta: dict | None = None,
+    prev_history: dict | None = None,
+    now_unix: int | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed fleet guard enforcing MIN_SERVERS_THRESHOLD, relative retention ratio, and active-provider wipeout check."""
+    now = int(time.time()) if now_unix is None else int(now_unix)
+    current_count = len(publishable_servers)
+    if current_count < MIN_SERVERS_THRESHOLD:
+        return (
+            False,
+            f"Safety guard triggered: only {current_count} publishable live servers found "
+            f"(minimum required: {MIN_SERVERS_THRESHOLD}). Skipping output generation to keep existing data.",
+        )
+
+    allow_override = ALLOW_LARGE_SERVER_DROP or (
+        os.environ.get("ALLOW_LARGE_SERVER_DROP", "").strip().lower() in {"1", "true", "yes"}
+    )
+    if allow_override:
+        return True, ""
+
+    prev_total = 0
+    prev_updated_unix = 0
+    prev_by_source: Counter = Counter()
+
+    if isinstance(prev_meta, dict) and isinstance(prev_meta.get("servers"), list) and prev_meta["servers"]:
+        prev_servers_list = [s for s in prev_meta["servers"] if isinstance(s, dict)]
+        prev_total = len(prev_servers_list)
+        prev_updated_unix = int(prev_meta.get("last_updated_unix", 0) or 0)
+        for srv in prev_servers_list:
+            src = str(srv.get("source") or _infer_source_from_id(srv.get("id", ""))).strip().lower()
+            if src:
+                prev_by_source[src] += 1
+    elif isinstance(prev_history, dict) and isinstance(prev_history.get("servers"), dict):
+        prev_updated_unix = int(prev_history.get("last_updated_unix", 0) or 0)
+        for sid, entry in prev_history["servers"].items():
+            if isinstance(entry, dict) and str(entry.get("h", "")).endswith("1"):
+                prev_total += 1
+                prev_by_source[_infer_source_from_id(sid)] += 1
+
+    if prev_total <= 0:
+        return True, ""
+
+    if prev_updated_unix > 0 and (now - prev_updated_unix) > DROP_GUARD_MAX_STALE_SECONDS:
+        return True, ""
+
+    min_baseline_for_ratio = max(10, MIN_SERVERS_THRESHOLD * 2)
+    if prev_total >= min_baseline_for_ratio and MIN_SERVER_RETENTION_RATIO > 0:
+        min_expected = max(MIN_SERVERS_THRESHOLD, int(math.ceil(prev_total * MIN_SERVER_RETENTION_RATIO)))
+        if current_count < min_expected:
+            return (
+                False,
+                f"Safety guard triggered: sudden fleet drop from {prev_total} to {current_count} servers "
+                f"(minimum required retention: {min_expected} at ratio {MIN_SERVER_RETENTION_RATIO:.2f}). "
+                "Skipping output generation to keep existing data.",
+            )
+
+    curr_by_source = Counter(str(s.get("source", "")).strip().lower() for s in publishable_servers)
+    for approved_src in ("vpngate", "riseup"):
+        prev_src_count = prev_by_source.get(approved_src, 0)
+        if prev_src_count >= PROVIDER_WIPEOUT_MIN_PREV and curr_by_source.get(approved_src, 0) == 0:
+            return (
+                False,
+                f"Safety guard triggered: previously active source '{approved_src}' dropped from "
+                f"{prev_src_count} to 0 live servers. Skipping output generation to keep existing data.",
+            )
+
+    return True, ""
+
+
 def compute_server_score(server: dict) -> int:
     """Compute a 0-100 quality score from latency, jitter/loss stability, rolling uptime, E2E speed, and throughput."""
     ping_ms = server.get("ping_ms")
@@ -2551,17 +2649,21 @@ def main():
     source_counts = Counter(str(server.get("source", "")).lower() for server in publishable_servers)
     print("Per-source publishable servers: " + ", ".join(f"{label}={source_counts.get(slug, 0)}" for label, slug in (("VPNGate", "vpngate"), ("RiseupVPN", "riseup"))))
 
-    if len(publishable_servers) < MIN_SERVERS_THRESHOLD:
-        message = (
-            f"Safety guard triggered: only {len(publishable_servers)} publishable live servers found "
-            f"(minimum required: {MIN_SERVERS_THRESHOLD}). Skipping output generation to keep existing data."
-        )
-        print(message)
-        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
-            print(f"::error::{message}")
-        return 2
+    history_path = HISTORY_INPUT_PATH or os.environ.get("HISTORY_INPUT_PATH", "")
+    prev_meta_path = PREV_META_PATH or os.environ.get("PREV_META_PATH", "")
+    prev_history = load_uptime_history(history_path)
+    prev_meta = load_previous_snapshot_meta(prev_meta_path)
 
-    prev_history = load_uptime_history(HISTORY_INPUT_PATH)
+    safety_ok, safety_message = check_fleet_drop_safety(
+        publishable_servers,
+        prev_meta=prev_meta,
+        prev_history=prev_history,
+    )
+    if not safety_ok:
+        print(safety_message)
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            print(f"::error::{safety_message}")
+        return 2
 
     print(f"Running GeoIP lookup for {len(publishable_servers)} publishable live servers...")
     updated_geo_cache = enrich_with_geoip(publishable_servers, geo_cache=prev_history.get("geo_cache"))

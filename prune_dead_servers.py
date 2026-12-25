@@ -12,6 +12,7 @@ Exit codes:
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 import shutil
 import sys
@@ -22,6 +23,7 @@ import fetch_servers
 
 PRUNE_MAX_WORKERS = int(os.environ.get("PRUNE_MAX_WORKERS", "30"))
 MIN_SERVERS_THRESHOLD = int(os.environ.get("MIN_SERVERS_THRESHOLD", str(fetch_servers.MIN_SERVERS_THRESHOLD)))
+MIN_PRUNE_RETENTION_RATIO = float(os.environ.get("MIN_PRUNE_RETENTION_RATIO", "0.50"))
 
 
 def _write_github_output(pairs: dict[str, str]) -> None:
@@ -155,7 +157,14 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             "removed_ids": [],
         }
 
-    if len(kept_meta) < MIN_SERVERS_THRESHOLD:
+    min_prune_required = MIN_SERVERS_THRESHOLD
+    if len(meta_servers) >= max(10, MIN_SERVERS_THRESHOLD * 2) and MIN_PRUNE_RETENTION_RATIO > 0:
+        min_prune_required = max(
+            MIN_SERVERS_THRESHOLD,
+            int(math.ceil(len(meta_servers) * MIN_PRUNE_RETENTION_RATIO)),
+        )
+
+    if len(kept_meta) < min_prune_required:
         return {
             "total_before": len(meta_servers),
             "removed_count": len(removed_ids),

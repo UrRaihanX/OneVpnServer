@@ -72,11 +72,21 @@ jobs:
       - name: Load previous uptime history
         if: steps.schedule_guard.outputs.should_run == 'true'
         run: |
-          if git fetch origin data --depth=1 2>/dev/null && git show FETCH_HEAD:history.json > prev_history.json 2>/dev/null; then
-            echo "Loaded previous history.json from data branch."
+          if git fetch origin data --depth=1 2>/dev/null; then
+            if git show FETCH_HEAD:history.json > prev_history.json 2>/dev/null; then
+              echo "Loaded previous history.json from data branch."
+            else
+              echo "No previous history.json found; starting fresh uptime window."
+              rm -f prev_history.json
+            fi
+            if git show FETCH_HEAD:servers_meta.json > prev_meta.json 2>/dev/null; then
+              echo "Loaded previous servers_meta.json from data branch."
+            else
+              rm -f prev_meta.json
+            fi
           else
-            echo "No previous history.json found; starting fresh uptime window."
-            rm -f prev_history.json
+            echo "No previous data branch found; starting fresh."
+            rm -f prev_history.json prev_meta.json
           fi
 
       - name: Fetch and Check VPN Servers
@@ -86,6 +96,7 @@ jobs:
           OUTPUT_DIR: dist
           DATA_BRANCH: data
           HISTORY_INPUT_PATH: prev_history.json
+          PREV_META_PATH: prev_meta.json
         run: python fetch_servers.py
 
       - name: Check generated bundle

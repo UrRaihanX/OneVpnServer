@@ -180,6 +180,54 @@ class SafetyGuardAndCollectorAuditTests(unittest.TestCase):
             with open(sentinel, encoding="utf-8") as f:
                 self.assertEqual(f.read(), '{"preserved":true}')
 
+    def test_safety_guard_blocks_large_fleet_drop_and_provider_wipeout(self):
+        import time as _time
+        now_unix = int(_time.time())
+        # Simulate the real 86 -> 30 incident: previous snapshot had 56 VPNGate + 30 Riseup (86 total),
+        # and current run has 0 VPNGate + 30 Riseup (30 >= MIN_SERVERS_THRESHOLD=5, but 65% drop & VPNGate wiped).
+        prev_servers = (
+            [{"id": f"198_51_100_{i}_1194_tcp", "source": "VPNGate"} for i in range(56)]
+            + [{"id": f"riseup_198_51_101_{i}_1194_udp", "source": "riseup"} for i in range(30)]
+        )
+        riseup_candidates = [
+            {
+                "ovpn_text": f"client\ndev tun\nproto udp\nremote 198.51.101.{i + 1} 1194\n",
+                "country": "France",
+                "country_code": "FR",
+                "source": "riseup",
+                "requires_auth": False,
+            }
+            for i in range(30)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "dist")
+            os.makedirs(out_dir)
+            sentinel = os.path.join(out_dir, "servers_meta.json")
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write('{"preserved":true}')
+            prev_meta_path = os.path.join(tmp, "prev_meta.json")
+            with open(prev_meta_path, "w", encoding="utf-8") as f:
+                json.dump({"last_updated_unix": now_unix - 1800, "total_servers": 86, "servers": prev_servers}, f)
+
+            stdout = io.StringIO()
+            with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=[]), \
+                 mock.patch.object(fetch_servers, "fetch_riseup", return_value=riseup_candidates), \
+                 mock.patch.object(fetch_servers, "check_server_health", return_value=(True, 35)), \
+                 mock.patch.object(fetch_servers, "OUTPUT_DIR", out_dir), \
+                 mock.patch.dict(
+                     os.environ,
+                     {"RUN_E2E_TESTS": "0", "PREV_META_PATH": prev_meta_path, "GITHUB_ACTIONS": "true"},
+                     clear=False,
+                 ), \
+                 redirect_stdout(stdout):
+                rc = fetch_servers.main()
+
+            self.assertEqual(rc, 2)
+            self.assertIn("Safety guard triggered", stdout.getvalue())
+            with open(sentinel, encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"preserved":true}')
+
+
     def test_riseup_gateway_has_non_empty_country_fallback(self):
         provider_resp = mock.Mock()
         provider_resp.json.return_value = {
