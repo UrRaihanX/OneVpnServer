@@ -354,6 +354,8 @@ GEO_CACHE_TTL_SECONDS = int(os.environ.get("GEO_CACHE_TTL_SECONDS", str(7 * 8640
 GEO_CACHE_MAX_ENTRIES = int(os.environ.get("GEO_CACHE_MAX_ENTRIES", "2000"))
 
 GEO_URL = "http://ip-api.com/batch"  # primary for accurate Proxy/VPN+Hosting+Mobile detection; free tier is HTTP only
+GEO_SINGLE_URL = "http://ip-api.com/json/{ip}"  # secondary ip-api endpoint (separate 45 req/min quota)
+GEO_SINGLE_MIN_INTERVAL = float(os.environ.get("GEO_SINGLE_MIN_INTERVAL", "1.4"))
 GEO_FIELDS = (
     "status,message,query,continent,continentCode,country,countryCode,"
     "region,regionName,city,lat,lon,timezone,offset,isp,org,as,asname,"
@@ -397,6 +399,36 @@ def post_geo_batch(payload: list):
             continue
         if isinstance(rows, list):
             return rows, res.headers
+    return None, {}
+
+
+def fetch_ipapi_single(ip: str) -> tuple[dict | None, dict]:
+    """GET one IP from ip-api.com single-IP endpoint (separate 45 req/min quota)."""
+    if not is_public_ipv4(ip):
+        return None, {}
+    url = GEO_SINGLE_URL.format(ip=quote(ip, safe=""))
+    for attempt in range(2):
+        try:
+            res = requests.get(url, params={"fields": GEO_FIELDS}, headers=HEADERS, timeout=15)
+        except requests.RequestException:
+            if attempt == 0:
+                time.sleep(2)
+                continue
+            return None, {}
+        if res.status_code == 429 and attempt == 0:
+            wait_sec = min(_header_int(res.headers, "X-Ttl", 5) + 1, 65)
+            time.sleep(wait_sec)
+            continue
+        if res.status_code == 200:
+            try:
+                row = res.json()
+            except ValueError:
+                return None, {}
+            if isinstance(row, dict):
+                if row.get("status") == "success":
+                    row.setdefault("query", ip)
+                return row, res.headers
+        break
     return None, {}
 
 
@@ -630,6 +662,32 @@ def enrich_with_geoip(
 
     geo_state = {"lock": threading.Lock(), "primary_exhausted": False}
 
+    def _resolve_via_ipapi_single(target_servers: list) -> int:
+        unique_ips = sorted({s["ip"] for s in target_servers})
+        resolved_by_ip = {}
+        last_single = 0.0
+        for ip in unique_ips:
+            gap = GEO_SINGLE_MIN_INTERVAL - (time.monotonic() - last_single)
+            if last_single and gap > 0:
+                time.sleep(gap)
+            geo, headers = fetch_ipapi_single(ip)
+            last_single = time.monotonic()
+            if geo and geo.get("status") == "success":
+                resolved_by_ip[ip] = geo
+                next_cache[ip] = {"ts": now, "row": geo}
+            if headers and _header_int(headers, "X-Rl", 1) <= 0:
+                time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
+
+        misses = 0
+        for server in target_servers:
+            geo = resolved_by_ip.get(server["ip"])
+            if geo:
+                apply_geo(server, geo)
+            else:
+                misses += 1
+                print(f"GeoIP miss for {server['ip']}: secondary ip-api.com single-IP lookup failed")
+        return misses
+
     def _resolve_via_https(target_servers: list) -> int:
         unique_ips = sorted({s["ip"] for s in target_servers})
         resolved_by_ip = {}
@@ -667,8 +725,8 @@ def enrich_with_geoip(
             last_request = time.monotonic()
 
             if rows is None:
-                print(f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; falling back to HTTPS providers for {len(batch)} servers.")
-                failed += _resolve_via_https(batch)
+                print(f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; falling back to secondary ip-api.com single-IP endpoint for {len(batch)} servers.")
+                failed += _resolve_via_ipapi_single(batch)
                 continue
 
             by_query = {row.get("query"): row for row in rows if isinstance(row, dict)}
