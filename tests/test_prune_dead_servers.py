@@ -143,6 +143,12 @@ class PruneDeadServersTests(unittest.TestCase):
             self.assertEqual(nxt_rapid["servers"][dead_sid]["h"], "11101")
             self.assertEqual(live[0]["uptime_checks"], 5)
 
+            # Rapid re-run right after a mid-interval prune MUST preserve the '0' outage
+            live_after_prune = [{"id": dead_sid, "ping_ms": 25, "speed_mbps": 10.0, "e2e_verified": True}]
+            nxt_preserve = fetch_servers.apply_history_and_scores(live_after_prune, loaded, now_unix=1400)
+            self.assertEqual(nxt_preserve["servers"][dead_sid]["h"], "11101")
+            self.assertEqual(live_after_prune[0]["uptime_percent"], 80.0)
+
 
 if __name__ == "__main__":
     unittest.main()

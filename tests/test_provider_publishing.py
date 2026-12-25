@@ -284,12 +284,86 @@ class GeoEnrichmentTests(unittest.TestCase):
         self.assertTrue(leaks["dns_leak_protected"])
         self.assertTrue(leaks["ipv6_leak_protected"])
 
+    def test_speedtest_parser_and_tunnel_runner(self):
+        self.assertEqual(fetch_servers.parse_curl_speedtest_output("200 524288 1250000.0"), 10.0)
+        self.assertIsNone(fetch_servers.parse_curl_speedtest_output("503 524288 1250000.0"))
+        self.assertIsNone(fetch_servers.parse_curl_speedtest_output("200 0 1250000.0"))
+        self.assertIsNone(fetch_servers.parse_curl_speedtest_output("not-valid-output"))
+
+        fake_down = mock.Mock(returncode=0, stdout="200 524288 2500000.0")
+        fake_up = mock.Mock(returncode=0, stdout="200 262144 625000.0")
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(fetch_servers.subprocess, "run", side_effect=[fake_down, fake_up]) as run_mock:
+            down_mbps, up_mbps = fetch_servers.run_tunnel_speedtest(
+                "tunovpn0", "162.159.192.1", "tunovpn0", tmp, {"PATH": "/usr/bin"}
+            )
+        self.assertEqual(down_mbps, 20.0)
+        self.assertEqual(up_mbps, 5.0)
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertIn("--interface", run_mock.call_args_list[0][0][0])
+        self.assertIn("--interface", run_mock.call_args_list[1][0][0])
+
+        # Measured download_mbps overrides missing CSV speed_mbps (e.g. RiseupVPN)
+        base_srv = {"ping_ms": 40, "uptime_percent": 100.0, "uptime_checks": 10, "e2e_verified": True, "speed_mbps": 0.0}
+        srv_measured = {**base_srv, "download_mbps": 50.0}
+        self.assertGreater(fetch_servers.compute_server_score(srv_measured), fetch_servers.compute_server_score(base_srv))
+
+    def test_https_geoip_skips_exhausted_primary_and_retries_fallback_429(self):
+        s1 = self.server("93.184.216.34")
+        s2 = self.server("1.1.1.1")
+        ipwho_limit = mock.Mock(status_code=200)
+        ipwho_limit.json.return_value = {"success": False, "message": "You've hit the monthly limit"}
+        fb_429 = mock.Mock(status_code=429)
+        fb_ok = mock.Mock(status_code=200)
+        fb_ok.json.return_value = {
+            "ipAddress": "1.1.1.1",
+            "countryName": "Australia",
+            "countryCode": "AU",
+            "continent": "Oceania",
+            "continentCode": "OC",
+            "regionCode": "QLD",
+            "regionName": "Queensland",
+            "cityName": "Brisbane",
+            "latitude": -27.47,
+            "longitude": 153.02,
+            "timeZones": ["Australia/Brisbane"],
+            "asn": 13335,
+            "asnOrganization": "Cloudflare",
+            "isProxy": False,
+        }
+
+        def fake_get(url, headers=None, timeout=10):
+            if "ipwho.is" in url:
+                return ipwho_limit
+            if url.endswith("/1.1.1.1"):
+                return fb_ok
+            return fb_ok
+
+        # Use 1 worker so execution order is deterministic: s1 exhausts primary, s2 skips primary.
+        with mock.patch.object(fetch_servers, "GEO_HTTPS_WORKERS", 1), \
+             mock.patch.object(fetch_servers.requests, "get", side_effect=fake_get) as get_mock, \
+             mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([s1, s2], now_unix=4000)
+        ipwho_calls = [c[0][0] for c in get_mock.call_args_list if "ipwho.is" in c[0][0]]
+        self.assertEqual(len(ipwho_calls), 1)
+        self.assertTrue(s1["geo_ok"])
+        self.assertTrue(s2["geo_ok"])
+
+        # Direct test of freeipapi.com HTTP 429 single retry
+        with mock.patch.object(fetch_servers.requests, "get", side_effect=[fb_429, fb_ok]) as fb_mock, \
+             mock.patch.object(fetch_servers.time, "sleep") as sleep_mock:
+            row = fetch_servers.fetch_https_geo_single("1.1.1.1", state={"primary_exhausted": True})
+        self.assertIsNotNone(row)
+        self.assertEqual(row["_geo_source"], "freeipapi.com")
+        self.assertEqual(fb_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(2)
+
     def test_process_server_has_null_geo_defaults(self):
         item = {"ip": "203.0.113.5", "port": 1194, "protocol": "udp", "country": "X",
                 "country_code": "US", "source": "vpngate", "ovpn_text": "client\n"}
         with mock.patch.object(fetch_servers, "check_server_health", return_value=(True, 20)):
             rec = fetch_servers.process_server(item)
-        for key in ("city", "region_name", "timezone", "mobile", "proxy", "hosting"):
+        for key in ("city", "region_name", "timezone", "mobile", "proxy", "hosting", "download_mbps", "upload_mbps"):
             self.assertIsNone(rec[key])
         self.assertFalse(rec["geo_ok"])
         self.assertEqual(rec["jitter_ms"], 0.0)
