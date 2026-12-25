@@ -188,8 +188,24 @@ class GeoEnrichmentTests(unittest.TestCase):
         self.assertTrue(all(x["geo_ok"] for x in servers))
 
     def test_default_https_geoip_and_7day_cache_and_fallback(self):
-        self.assertEqual(fetch_servers.GEO_PROVIDER, "https")
-        s1 = self.server("93.184.216.34")
+        self.assertEqual(fetch_servers.GEO_PROVIDER, "ip-api")
+
+        # Default provider (ip-api) preserves proxy, hosting, and mobile detection.
+        s_def = self.server("51.159.197.229")
+        with mock.patch.object(
+            fetch_servers.requests,
+            "post",
+            return_value=self.ok_response([self.row("51.159.197.229", proxy=True, hosting=True, mobile=False)]),
+        ) as default_post, mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([s_def], now_unix=500)
+        default_post.assert_called_once()
+        self.assertIs(s_def["proxy"], True)
+        self.assertIs(s_def["hosting"], True)
+        self.assertIs(s_def["mobile"], False)
+        self.assertEqual(s_def["geo_source"], "ip-api.com")
+
+        # When ip-api batch fails (returns None), default mode falls back to HTTPS automatically.
+        s_fb = self.server("93.184.216.34")
         ipwho_resp = mock.Mock(status_code=200)
         ipwho_resp.json.return_value = {
             "ip": "93.184.216.34",
@@ -206,9 +222,17 @@ class GeoEnrichmentTests(unittest.TestCase):
             "connection": {"asn": 7765, "org": "Koumbit", "isp": "Koumbit", "type": "hosting"},
             "timezone": {"id": "America/Toronto", "offset": -18000},
         }
+        with mock.patch.object(fetch_servers, "post_geo_batch", return_value=(None, {})), \
+             mock.patch.object(fetch_servers.requests, "get", return_value=ipwho_resp) as auto_https_get:
+            fetch_servers.enrich_with_geoip([s_fb], now_unix=900)
+        auto_https_get.assert_called_once()
+        self.assertEqual((s_fb["country"], s_fb["city"], s_fb["geo_source"]), ("Canada", "Montreal", "ipwho.is"))
+
+        # Explicit HTTPS mode uses ipwho.is primary without calling HTTP post.
+        s1 = self.server("93.184.216.34")
         with mock.patch.object(fetch_servers.requests, "get", return_value=ipwho_resp) as https_get, \
              mock.patch.object(fetch_servers.requests, "post") as http_post:
-            cache = fetch_servers.enrich_with_geoip([s1], now_unix=1000)
+            cache = fetch_servers.enrich_with_geoip([s1], now_unix=1000, provider="https")
         http_post.assert_not_called()
         https_get.assert_called_once()
         self.assertTrue(https_get.call_args[0][0].startswith("https://"))
@@ -219,7 +243,7 @@ class GeoEnrichmentTests(unittest.TestCase):
         # Second run hits 7-day cache with zero network requests
         s1_cached = self.server("93.184.216.34")
         with mock.patch.object(fetch_servers.requests, "get") as https_get2:
-            fetch_servers.enrich_with_geoip([s1_cached], geo_cache=cache, now_unix=2000)
+            fetch_servers.enrich_with_geoip([s1_cached], geo_cache=cache, now_unix=2000, provider="https")
         https_get2.assert_not_called()
         self.assertEqual(s1_cached["city"], "Montreal")
         self.assertTrue(s1_cached["geo_ok"])
@@ -245,7 +269,7 @@ class GeoEnrichmentTests(unittest.TestCase):
             "isProxy": False,
         }
         with mock.patch.object(fetch_servers.requests, "get", side_effect=[fail_resp, fallback_resp]) as https_fb:
-            fetch_servers.enrich_with_geoip([s2], now_unix=3000)
+            fetch_servers.enrich_with_geoip([s2], now_unix=3000, provider="https")
         self.assertEqual(https_fb.call_count, 2)
         self.assertTrue(all(c[0][0].startswith("https://") for c in https_fb.call_args_list))
         self.assertEqual((s2["country"], s2["city"], s2["geo_source"]), ("Australia", "Brisbane", "freeipapi.com"))
@@ -343,7 +367,7 @@ class GeoEnrichmentTests(unittest.TestCase):
         with mock.patch.object(fetch_servers, "GEO_HTTPS_WORKERS", 1), \
              mock.patch.object(fetch_servers.requests, "get", side_effect=fake_get) as get_mock, \
              mock.patch.object(fetch_servers.time, "sleep"):
-            fetch_servers.enrich_with_geoip([s1, s2], now_unix=4000)
+            fetch_servers.enrich_with_geoip([s1, s2], now_unix=4000, provider="https")
         ipwho_calls = [c[0][0] for c in get_mock.call_args_list if "ipwho.is" in c[0][0]]
         self.assertEqual(len(ipwho_calls), 1)
         self.assertTrue(s1["geo_ok"])

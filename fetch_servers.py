@@ -346,14 +346,14 @@ def measure_endpoint_quality(
     }
 
 
-GEO_PROVIDER = os.environ.get("GEO_PROVIDER", "https").strip().lower()
+GEO_PROVIDER = os.environ.get("GEO_PROVIDER", "ip-api").strip().lower()
 GEO_HTTPS_PRIMARY_URL = os.environ.get("GEO_HTTPS_PRIMARY_URL", "https://ipwho.is/{ip}")
 GEO_HTTPS_FALLBACK_URL = os.environ.get("GEO_HTTPS_FALLBACK_URL", "https://freeipapi.com/api/json/{ip}")
 GEO_HTTPS_WORKERS = int(os.environ.get("GEO_HTTPS_WORKERS", "6"))
 GEO_CACHE_TTL_SECONDS = int(os.environ.get("GEO_CACHE_TTL_SECONDS", str(7 * 86400)))
 GEO_CACHE_MAX_ENTRIES = int(os.environ.get("GEO_CACHE_MAX_ENTRIES", "2000"))
 
-GEO_URL = "http://ip-api.com/batch"  # legacy batch mode (GEO_PROVIDER=ip-api)
+GEO_URL = "http://ip-api.com/batch"  # primary for accurate Proxy/VPN+Hosting+Mobile detection; free tier is HTTP only
 GEO_FIELDS = (
     "status,message,query,continent,continentCode,country,countryCode,"
     "region,regionName,city,lat,lon,timezone,offset,isp,org,as,asname,"
@@ -628,6 +628,31 @@ def enrich_with_geoip(
         print(f"GeoIP done: {len(servers)}/{len(servers)} resolved ({cache_hits} from cache).")
         return next_cache
 
+    geo_state = {"lock": threading.Lock(), "primary_exhausted": False}
+
+    def _resolve_via_https(target_servers: list) -> int:
+        unique_ips = sorted({s["ip"] for s in target_servers})
+        resolved_by_ip = {}
+        workers = max(1, min(GEO_HTTPS_WORKERS, len(unique_ips)))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for ip, geo in zip(
+                unique_ips,
+                executor.map(lambda target_ip: fetch_https_geo_single(target_ip, geo_state), unique_ips),
+            ):
+                if geo and geo.get("status") == "success":
+                    resolved_by_ip[ip] = geo
+                    next_cache[ip] = {"ts": now, "row": geo}
+
+        misses = 0
+        for server in target_servers:
+            geo = resolved_by_ip.get(server["ip"])
+            if geo:
+                apply_geo(server, geo)
+            else:
+                misses += 1
+                print(f"GeoIP miss for {server['ip']}: HTTPS lookup returned no valid record")
+        return misses
+
     failed = 0
     if active_provider == "ip-api":
         last_request = 0.0
@@ -642,8 +667,8 @@ def enrich_with_geoip(
             last_request = time.monotonic()
 
             if rows is None:
-                failed += len(batch)
-                print(f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; {len(batch)} servers keep empty geo fields.")
+                print(f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; falling back to HTTPS providers for {len(batch)} servers.")
+                failed += _resolve_via_https(batch)
                 continue
 
             by_query = {row.get("query"): row for row in rows if isinstance(row, dict)}
@@ -660,26 +685,7 @@ def enrich_with_geoip(
             if _header_int(headers, "X-Rl", 1) <= 0:
                 time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
     else:
-        unique_ips = sorted({s["ip"] for s in uncached_servers})
-        resolved_by_ip = {}
-        geo_state = {"lock": threading.Lock(), "primary_exhausted": False}
-        workers = max(1, min(GEO_HTTPS_WORKERS, len(unique_ips)))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            for ip, geo in zip(
-                unique_ips,
-                executor.map(lambda target_ip: fetch_https_geo_single(target_ip, geo_state), unique_ips),
-            ):
-                if geo and geo.get("status") == "success":
-                    resolved_by_ip[ip] = geo
-                    next_cache[ip] = {"ts": now, "row": geo}
-
-        for server in uncached_servers:
-            geo = resolved_by_ip.get(server["ip"])
-            if geo:
-                apply_geo(server, geo)
-            else:
-                failed += 1
-                print(f"GeoIP miss for {server['ip']}: HTTPS lookup returned no valid record")
+        failed += _resolve_via_https(uncached_servers)
 
     next_cache = _prune_geo_cache(next_cache, now)
     print(
