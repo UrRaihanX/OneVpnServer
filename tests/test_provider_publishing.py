@@ -187,6 +187,22 @@ class GeoEnrichmentTests(unittest.TestCase):
         self.assertGreaterEqual(sleep.call_count, 2)
         self.assertTrue(all(x["geo_ok"] for x in servers))
 
+    def test_batch_deduplicates_duplicate_ips(self):
+        tcp_srv = {**self.server("203.0.113.55"), "protocol": "tcp"}
+        udp_srv = {**self.server("203.0.113.55"), "protocol": "udp"}
+        with mock.patch.object(
+            fetch_servers.requests,
+            "post",
+            return_value=self.ok_response([self.row("203.0.113.55", city="Osaka")]),
+        ) as post_mock, mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([tcp_srv, udp_srv], provider="ip-api")
+        post_mock.assert_called_once()
+        sent_payload = post_mock.call_args.kwargs.get("json") or post_mock.call_args[1].get("json")
+        self.assertEqual(len(sent_payload), 1)
+        self.assertEqual(sent_payload[0]["query"], "203.0.113.55")
+        self.assertEqual((tcp_srv["city"], udp_srv["city"]), ("Osaka", "Osaka"))
+        self.assertTrue(tcp_srv["geo_ok"] and udp_srv["geo_ok"])
+
     def test_default_https_geoip_and_7day_cache_and_fallback(self):
         self.assertEqual(fetch_servers.GEO_PROVIDER, "ip-api")
 
@@ -330,6 +346,9 @@ class GeoEnrichmentTests(unittest.TestCase):
         leaks = fetch_servers.inspect_profile_leak_protection(patched)
         self.assertTrue(leaks["dns_leak_protected"])
         self.assertTrue(leaks["ipv6_leak_protected"])
+        self.assertFalse(fetch_servers.has_public_ipv6_in_addr_output("    inet6 fd15:53b6:dead::2/64 scope global \n"))
+        self.assertFalse(fetch_servers.has_public_ipv6_in_addr_output("    inet6 fe80::1/64 scope link \n"))
+        self.assertTrue(fetch_servers.has_public_ipv6_in_addr_output("    inet6 2606:4700:4700::1111/64 scope global \n"))
 
     def test_speedtest_parser_and_tunnel_runner(self):
         self.assertEqual(fetch_servers.parse_curl_speedtest_output("200 524288 1250000.0"), 10.0)
@@ -349,6 +368,17 @@ class GeoEnrichmentTests(unittest.TestCase):
         self.assertEqual(run_mock.call_count, 2)
         self.assertIn("--interface", run_mock.call_args_list[0][0][0])
         self.assertIn("--interface", run_mock.call_args_list[1][0][0])
+
+        # Download transport failure (e.g., curl timeout 28) skips upload probe to avoid double timeout.
+        fake_timeout = mock.Mock(returncode=28, stdout="")
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(fetch_servers.subprocess, "run", return_value=fake_timeout) as timeout_mock:
+            down_t, up_t = fetch_servers.run_tunnel_speedtest(
+                "tunovpn0", "162.159.192.1", "tunovpn0", tmp, {"PATH": "/usr/bin"}
+            )
+        self.assertIsNone(down_t)
+        self.assertIsNone(up_t)
+        self.assertEqual(timeout_mock.call_count, 1)
 
         # Measured download_mbps overrides missing CSV speed_mbps (e.g. RiseupVPN)
         base_srv = {"ping_ms": 40, "uptime_percent": 100.0, "uptime_checks": 10, "e2e_verified": True, "speed_mbps": 0.0}

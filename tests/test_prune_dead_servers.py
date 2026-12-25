@@ -149,6 +149,33 @@ class PruneDeadServersTests(unittest.TestCase):
             self.assertEqual(nxt_preserve["servers"][dead_sid]["h"], "11101")
             self.assertEqual(live_after_prune[0]["uptime_percent"], 80.0)
 
+    def test_prune_resorts_surviving_servers_by_score_and_ping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = os.path.join(tmp, "in")
+            out_dir = os.path.join(tmp, "out")
+            self._make_snapshot(in_dir, count=6)
+
+            def fake_health(ip, port, proto, has_tls_key=False):
+                if ip == "198.51.100.15":
+                    return False, None
+                if ip == "198.51.100.10":
+                    return True, 350
+                if ip == "198.51.100.14":
+                    return True, 18
+                return True, 120
+
+            with mock.patch.object(prune_dead_servers.fetch_servers, "check_server_health", side_effect=fake_health):
+                summary = prune_dead_servers.prune_snapshot(in_dir, out_dir, now_unix=2500)
+
+            self.assertTrue(summary["needs_publish"])
+            with open(os.path.join(out_dir, "servers_meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            with open(os.path.join(out_dir, "servers.json"), encoding="utf-8") as f:
+                full = json.load(f)
+            self.assertEqual(meta["servers"][0]["ip"], "198.51.100.14")
+            self.assertEqual(meta["servers"][-1]["ip"], "198.51.100.10")
+            self.assertEqual([s["id"] for s in meta["servers"]], [s["id"] for s in full["servers"]])
+
 
 if __name__ == "__main__":
     unittest.main()

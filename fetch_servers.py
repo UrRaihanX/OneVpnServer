@@ -641,9 +641,9 @@ def enrich_with_geoip(
     now_unix: int | None = None,
     provider: str | None = None,
 ) -> dict:
-    """Enrich servers with GeoIP metadata (encrypted HTTPS + 7-day cache by default)."""
+    """Enrich servers with GeoIP metadata (ip-api.com primary + single-IP fallback + 7-day cache by default)."""
     now = int(time.time()) if now_unix is None else int(now_unix)
-    active_provider = (provider or GEO_PROVIDER or "https").strip().lower()
+    active_provider = (provider or GEO_PROVIDER or "ip-api").strip().lower()
     next_cache = _prune_geo_cache(geo_cache or {}, now)
 
     uncached_servers = []
@@ -713,10 +713,15 @@ def enrich_with_geoip(
 
     failed = 0
     if active_provider == "ip-api":
+        servers_by_ip: dict[str, list[dict]] = {}
+        for server in uncached_servers:
+            servers_by_ip.setdefault(server["ip"], []).append(server)
+        unique_ips = sorted(servers_by_ip.keys())
+
         last_request = 0.0
-        for i in range(0, len(uncached_servers), GEO_BATCH_SIZE):
-            batch = uncached_servers[i:i + GEO_BATCH_SIZE]
-            payload = [{"query": s["ip"], "fields": GEO_FIELDS} for s in batch]
+        for i in range(0, len(unique_ips), GEO_BATCH_SIZE):
+            ip_batch = unique_ips[i:i + GEO_BATCH_SIZE]
+            payload = [{"query": ip, "fields": GEO_FIELDS} for ip in ip_batch]
 
             gap = GEO_MIN_INTERVAL - (time.monotonic() - last_request)
             if last_request and gap > 0:
@@ -725,20 +730,26 @@ def enrich_with_geoip(
             last_request = time.monotonic()
 
             if rows is None:
-                print(f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; falling back to secondary ip-api.com single-IP endpoint for {len(batch)} servers.")
-                failed += _resolve_via_ipapi_single(batch)
+                batch_servers = [srv for ip in ip_batch for srv in servers_by_ip[ip]]
+                print(
+                    f"GeoIP batch {i // GEO_BATCH_SIZE + 1} failed; falling back to secondary "
+                    f"ip-api.com single-IP endpoint for {len(batch_servers)} servers ({len(ip_batch)} unique IPs)."
+                )
+                failed += _resolve_via_ipapi_single(batch_servers)
                 continue
 
             by_query = {row.get("query"): row for row in rows if isinstance(row, dict)}
-            for server in batch:
-                geo = by_query.get(server["ip"])
+            for ip in ip_batch:
+                geo = by_query.get(ip)
+                targets = servers_by_ip[ip]
                 if geo and geo.get("status") == "success":
-                    apply_geo(server, geo)
-                    next_cache[server["ip"]] = {"ts": now, "row": geo}
+                    next_cache[ip] = {"ts": now, "row": geo}
+                    for server in targets:
+                        apply_geo(server, geo)
                 else:
-                    failed += 1
+                    failed += len(targets)
                     reason = (geo or {}).get("message", "no row returned")
-                    print(f"GeoIP miss for {server['ip']}: {reason}")
+                    print(f"GeoIP miss for {ip}: {reason}")
 
             if _header_int(headers, "X-Rl", 1) <= 0:
                 time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
@@ -1452,6 +1463,18 @@ def inspect_profile_leak_protection(ovpn_text: str) -> dict:
     }
 
 
+def has_public_ipv6_in_addr_output(stdout: str) -> bool:
+    """Return True only if ip -6 addr output contains a publicly routable global IPv6 address (ignoring RFC 4193 ULA sinks like OpenVPN block-ipv6 fd15:53b6:dead::/64)."""
+    for match in re.finditer(r"\binet6\s+([0-9a-fA-F:]+)(?:/\d+)?", stdout or ""):
+        try:
+            addr = ipaddress.IPv6Address(match.group(1))
+        except ValueError:
+            continue
+        if addr.is_global and not addr.is_private:
+            return True
+    return False
+
+
 def parse_curl_speedtest_output(stdout: str) -> float | None:
     """Parse '<http_code> <bytes> <speed_bytes_per_sec>' from curl -w into Mbps."""
     parts = (stdout or "").strip().split()
@@ -1489,6 +1512,7 @@ def run_tunnel_speedtest(
     ]
 
     down_mbps = None
+    down_transport_ok = False
     try:
         down_bytes = max(1024, int(E2E_SPEEDTEST_DOWN_BYTES))
         down_res = subprocess.run(
@@ -1500,9 +1524,13 @@ def run_tunnel_speedtest(
             capture_output=True, text=True, timeout=sub_timeout, env=safe_env,
         )
         if down_res.returncode == 0:
+            down_transport_ok = True
             down_mbps = parse_curl_speedtest_output(down_res.stdout)
     except (Exception, subprocess.TimeoutExpired):
         down_mbps = None
+
+    if not down_transport_ok:
+        return None, None
 
     up_mbps = None
     try:
@@ -1510,7 +1538,7 @@ def run_tunnel_speedtest(
         up_path = os.path.join(temp_dir, "upload.bin")
         with open(up_path, "wb") as up_file:
             up_file.write(b"\x00" * up_bytes)
-        os.chmod(up_path, 0o600)
+        os.chmod(up_path, 0o644)
         up_res = subprocess.run(
             base_cmd + [
                 "-X", "POST",
@@ -1747,7 +1775,7 @@ def run_openvpn_end_to_end(item: dict):
                 ["ip", "-6", "addr", "show", "dev", tun_device, "scope", "global"],
                 capture_output=True, text=True, timeout=5,
             )
-            has_global_tun_v6 = bool(v6_check.returncode == 0 and "inet6 " in v6_check.stdout)
+            has_global_tun_v6 = bool(v6_check.returncode == 0 and has_public_ipv6_in_addr_output(v6_check.stdout))
             item["e2e_handshake_ms"] = handshake_ms
             item["e2e_ping_ms"] = e2e_ping_ms
             item["tls_version"] = tls_info["tls_version"]

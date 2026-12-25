@@ -165,6 +165,10 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             "removed_ids": removed_ids,
         }
 
+    sort_key = lambda x: (not x.get("e2e_verified", False), -x.get("score", 0), x.get("ping_ms", 999999))
+    kept_meta.sort(key=sort_key)
+    kept_full.sort(key=sort_key)
+
     parent_dir = os.path.dirname(os.path.abspath(output_dir))
     os.makedirs(parent_dir, exist_ok=True)
     staging_dir = tempfile.mkdtemp(prefix=".onevpn-prune-", dir=parent_dir)
