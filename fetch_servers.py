@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import ipaddress
 from datetime import timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import requests
 from cryptography import x509
 from io import StringIO
@@ -883,25 +883,50 @@ def fetch_vpngate():
 
 
 
+def _validate_leap_https_url(url: str, label: str) -> None:
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"{label} must use an https:// URL")
+    host = parsed.hostname.strip().lower()
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".internal"):
+        raise ValueError(f"{label} points to a disallowed local host: {host}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            if not is_routable_ipv4(str(ip_obj)):
+                raise ValueError(f"{label} points to a non-routable IPv4 address: {host}")
+        elif not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+            raise ValueError(f"{label} points to a non-public IPv6 address: {host}")
+
+
+def _assert_safe_leap_response(resp, label: str) -> None:
+    final_url = getattr(resp, "url", None)
+    if isinstance(final_url, str) and final_url.strip():
+        _validate_leap_https_url(final_url, f"{label} redirect target")
+
+
 def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str):
     """Discover a LEAP provider dynamically and build Android-compatible OpenVPN profiles."""
     candidates = []
     try:
-        try:
-            provider_response = requests.get(provider_url, headers=HEADERS, timeout=(8, 20))
-            provider_response.raise_for_status()
-            provider = provider_response.json()
-        except Exception:
-            raise
+        _validate_leap_https_url(provider_url, f"{provider_name} provider_url")
+        provider_response = requests.get(provider_url, headers=HEADERS, timeout=(8, 20), verify=True)
+        provider_response.raise_for_status()
+        _assert_safe_leap_response(provider_response, f"{provider_name} provider_url")
+        provider = provider_response.json()
 
         api_uri = str(provider["api_uri"]).rstrip("/")
         api_version = str(provider.get("api_version", "3") or "3").strip("/")
         ca_cert_uri = str(provider["ca_cert_uri"])
-        if not api_uri.startswith("https://") or not ca_cert_uri.startswith("https://"):
-            raise ValueError(f"{provider_name} provider.json contains a non-HTTPS API or CA URL")
+        _validate_leap_https_url(api_uri, f"{provider_name} api_uri")
+        _validate_leap_https_url(ca_cert_uri, f"{provider_name} ca_cert_uri")
 
-        ca_response = requests.get(ca_cert_uri, headers=HEADERS, timeout=(8, 25))
+        ca_response = requests.get(ca_cert_uri, headers=HEADERS, timeout=(8, 25), verify=True)
         ca_response.raise_for_status()
+        _assert_safe_leap_response(ca_response, f"{provider_name} ca_cert_uri")
         ca_pem = ca_response.text.strip()
         if "-----BEGIN CERTIFICATE-----" not in ca_pem:
             raise ValueError(f"{provider_name} CA endpoint did not return a PEM certificate")
@@ -914,6 +939,7 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
             headers=HEADERS, timeout=(8, 30), verify=True,
         )
         gateways_response.raise_for_status()
+        _assert_safe_leap_response(gateways_response, f"{provider_name} eip-service.json")
         service = gateways_response.json()
         gateways = service.get("gateways", [])
         if not isinstance(gateways, list) or not gateways:
@@ -924,6 +950,7 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
             f"{api_root}/cert", headers=HEADERS, timeout=(8, 30), verify=True,
         )
         cert_response.raise_for_status()
+        _assert_safe_leap_response(cert_response, f"{provider_name} /cert")
         cert_bundle = cert_response.text
         cert_match = re.search(
             r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
@@ -1263,7 +1290,7 @@ def _sanitize_ovpn_allowlist(
 
         if directive == "remote":
             if pinned_ip and pinned_port:
-                if reject_non_public_ip and not is_public_ipv4(pinned_ip):
+                if not is_routable_ipv4(pinned_ip) or (reject_non_public_ip and not is_public_ipv4(pinned_ip)):
                     return None, "remote endpoint is not a public IPv4 address"
                 if not remote_emitted:
                     if pinned_proto in {"tcp", "udp"}:
@@ -1276,15 +1303,19 @@ def _sanitize_ovpn_allowlist(
                 port_num = int(args[1])
                 host_val = args[0]
                 if 1 <= port_num <= 65535 and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host_val):
-                    if reject_non_public_ip and is_valid_ipv4(host_val) and not is_public_ipv4(host_val):
-                        return None, "remote endpoint is not a public IPv4 address"
-                    proto_suffix = (
-                        f" {args[2].lower()}"
-                        if len(args) >= 3 and args[2].lower() in ALLOWED_PROTOS
-                        else ""
-                    )
-                    output.append(f"remote {host_val} {port_num}{proto_suffix}")
-                    remote_emitted = True
+                    if is_valid_ipv4(host_val):
+                        if not is_routable_ipv4(host_val):
+                            return None, "remote endpoint is not a routable IPv4 address"
+                        if reject_non_public_ip and not is_public_ipv4(host_val):
+                            return None, "remote endpoint is not a public IPv4 address"
+                    if not remote_emitted:
+                        proto_suffix = (
+                            f" {args[2].lower()}"
+                            if len(args) >= 3 and args[2].lower() in ALLOWED_PROTOS
+                            else ""
+                        )
+                        output.append(f"remote {host_val} {port_num}{proto_suffix}")
+                        remote_emitted = True
             continue
 
         if directive in SAFE_OVPN_NO_ARG_DIRECTIVES:
@@ -1707,6 +1738,10 @@ def run_openvpn_end_to_end(item: dict):
                     return False, "tunnel came up but isolated table route could not be added"
                 route_added = True
 
+                subprocess.run(
+                    ["sudo", "ip", "rule", "del", "pref", rule_pref],
+                    capture_output=True, text=True, timeout=5,
+                )
                 rule_result = subprocess.run(
                     ["sudo", "ip", "rule", "add", "oif", tun_device, "table", table_id, "pref", rule_pref],
                     capture_output=True, text=True, timeout=5,
@@ -2018,7 +2053,7 @@ def run_end_to_end_checks(healthy_servers: list):
                     return
                 stats["attempts"] += 1
 
-            _E2E_THREAD_LOCAL.slot_id = slot_id if workers > 1 else None
+            _E2E_THREAD_LOCAL.slot_id = slot_id
             _E2E_THREAD_LOCAL.egress_ip = shared_egress_ip
             _E2E_THREAD_LOCAL.speed_ip = shared_speed_ip
             ok, detail = run_openvpn_end_to_end(server)

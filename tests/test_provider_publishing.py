@@ -522,6 +522,63 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("remote 93.184.216.34 443", patched)
         self.assertIn("<ca>", patched)
 
+    def test_patch_ovpn_rejects_private_ip_strips_extra_remotes_and_guards_leap_redirects_and_single_worker_slot(self):
+        # 1. patch_ovpn_config must reject private/loopback/metadata IPv4 literals
+        for bad_ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "192.168.1.1"):
+            with self.assertRaises(ValueError):
+                fetch_servers.patch_ovpn_config(f"client\ndev tun\nremote {bad_ip} 1194\n", False)
+
+        # 2. patch_ovpn_config must emit at most one remote directive
+        multi = fetch_servers.patch_ovpn_config(
+            "client\ndev tun\nremote 93.184.216.34 443\nremote 93.184.216.35 1194\n",
+            False,
+        )
+        remote_lines = [line for line in multi.splitlines() if line.strip().startswith("remote ")]
+        self.assertEqual(remote_lines, ["remote 93.184.216.34 443"])
+
+        # 3. fetch_leap_provider must reject redirects to HTTP or private/metadata hosts
+        provider_resp = mock.Mock(url="https://riseup.net/provider.json")
+        provider_resp.raise_for_status.return_value = None
+        provider_resp.json.return_value = {
+            "api_uri": "https://api.black.riseup.net",
+            "api_version": "3",
+            "ca_cert_uri": "https://black.riseup.net/ca.crt",
+        }
+        redirected_ca = mock.Mock(
+            url="http://169.254.169.254/latest/meta-data/",
+            text="-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        redirected_ca.raise_for_status.return_value = None
+        with mock.patch.object(fetch_servers.requests, "get", side_effect=[provider_resp, redirected_ca]):
+            self.assertEqual(
+                fetch_servers.fetch_leap_provider("RiseupVPN", "https://riseup.net/provider.json", "riseup"),
+                [],
+            )
+
+        # 4. E2E_MAX_WORKERS=1 must still assign an isolated slot_id (0 -> tunovpn0, table 120) instead of None
+        observed_slots = []
+        srv = {
+            "id": "198_51_100_10_1194_tcp",
+            "ip": "198.51.100.10",
+            "port": 1194,
+            "protocol": "tcp",
+            "source": "VPNGate",
+            "ping_ms": 20,
+            "_publishable": True,
+            "_has_tls_key": False,
+            "_ovpn_text": "client\ndev tun\nproto tcp\nremote 198.51.100.10 1194\n",
+        }
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_WORKERS", 1), \
+             mock.patch.object(
+                 fetch_servers,
+                 "run_openvpn_end_to_end",
+                 side_effect=lambda item: (observed_slots.append(getattr(fetch_servers._E2E_THREAD_LOCAL, "slot_id", None)) or True, "ok"),
+             ):
+            fetch_servers.run_end_to_end_checks([srv])
+        self.assertEqual(observed_slots, [0])
+
     def test_private_and_reserved_ips_rejected_and_hostname_pinned(self):
         for bad_ip in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1"):
             ip, _, _, _ = fetch_servers.extract_server_endpoint(f"client\nremote {bad_ip} 1194\n")
