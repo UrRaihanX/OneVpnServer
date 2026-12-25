@@ -1954,7 +1954,38 @@ def run_openvpn_end_to_end(item: dict):
 SHARED_INFRA_SOURCES = frozenset({"riseup"})
 
 
-def run_end_to_end_checks(healthy_servers: list):
+def _e2e_candidate_priority_key(server: dict, prev_servers: dict) -> tuple:
+    """Order E2E candidates so proven stable servers are verified before new or chronically flapping endpoints."""
+    sid = str(server.get("id") or "")
+    entry = prev_servers.get(sid, {}) if isinstance(prev_servers, dict) else {}
+    hist = str(entry.get("h", "")) if isinstance(entry, dict) else ""
+    checks = len(hist)
+    up_ratio = (hist.count("1") / checks) if checks > 0 else 0.0
+
+    if checks >= 3 and up_ratio >= 0.75 and hist.endswith("1"):
+        tier = 0
+        stability_rank = (-round(up_ratio, 3), -min(checks, 24))
+    elif checks >= 3 and up_ratio < 0.50:
+        tier = 2
+        stability_rank = (-round(up_ratio, 3), 0)
+    else:
+        tier = 1
+        stability_rank = (0.0, 0)
+
+    return (
+        tier,
+        stability_rank[0],
+        stability_rank[1],
+        0 if server.get("_has_tls_key") else 1,
+        server.get("ping_ms", float("inf")),
+    )
+
+
+def run_end_to_end_checks(
+    healthy_servers: list,
+    prev_history: dict | None = None,
+    untested_ids_out: set | None = None,
+):
     """Run parallel time-bounded E2E checks across all publishable source/protocol groups."""
     if os.environ.get("RUN_E2E_TESTS", "1").strip().lower() in {"0", "false", "no"}:
         print("VPN E2E checks disabled by RUN_E2E_TESTS.")
@@ -1974,6 +2005,13 @@ def run_end_to_end_checks(healthy_servers: list):
             return []
         print("VPN E2E checks skipped because the OpenVPN client is unavailable; continuing unverified (E2E_REQUIRE_VERIFIED=0).")
         return healthy_servers
+
+    prev_servers_map = (
+        prev_history.get("servers", {})
+        if isinstance(prev_history, dict) and isinstance(prev_history.get("servers"), dict)
+        else {}
+    )
+
     grouped = {}
     for server in healthy_servers:
         if server.get("_publishable", True) and server.get("protocol") in {"tcp", "udp"}:
@@ -1985,14 +2023,14 @@ def run_end_to_end_checks(healthy_servers: list):
     overall_deadline = overall_start + max(0.0, E2E_TIME_BUDGET_SECONDS)
     workers = max(1, int(E2E_MAX_WORKERS))
 
-    # Build per-group ordered candidate queues (TLS-keyed + lowest ping first).
+    # Build per-group ordered candidate queues (proven high-uptime + TLS-keyed + lowest ping first).
     group_queues = {}
     group_targets = {}
     group_stats = {}
     for (source, proto), candidates in groups:
         ordered = sorted(
             candidates,
-            key=lambda x: (0 if x.get("_has_tls_key") else 1, x.get("ping_ms", float("inf"))),
+            key=lambda x: _e2e_candidate_priority_key(x, prev_servers_map),
         )
         is_shared_infra = source in SHARED_INFRA_SOURCES
         max_attempts = E2E_SHARED_INFRA_MAX_ATTEMPTS if is_shared_infra else E2E_MAX_TESTS_PER_GROUP
@@ -2026,6 +2064,7 @@ def run_end_to_end_checks(healthy_servers: list):
         except OSError:
             shared_speed_ip = None
 
+    attempted_ids = set()
     failed_ids = set()
     state_lock = threading.Lock()
     slot_pool = queue.Queue()
@@ -2052,6 +2091,8 @@ def run_end_to_end_checks(healthy_servers: list):
                 if stats["attempts"] > 0 and time.monotonic() >= overall_deadline:
                     return
                 stats["attempts"] += 1
+                if server.get("id"):
+                    attempted_ids.add(server["id"])
 
             _E2E_THREAD_LOCAL.slot_id = slot_id
             _E2E_THREAD_LOCAL.egress_ip = shared_egress_ip
@@ -2084,6 +2125,12 @@ def run_end_to_end_checks(healthy_servers: list):
             for fut in futures:
                 fut.result()
 
+    if untested_ids_out is not None:
+        for srv in healthy_servers:
+            sid = srv.get("id")
+            if sid and sid not in attempted_ids:
+                untested_ids_out.add(sid)
+
     elapsed = time.monotonic() - overall_start
     passed_groups = 0
     checked_groups = len(groups)
@@ -2099,6 +2146,11 @@ def run_end_to_end_checks(healthy_servers: list):
             print(
                 f"{source.upper()} E2E GROUP PASS ({proto.upper()}): "
                 f"{stats['passes']}/{stats['attempts']} candidate(s) passed."
+            )
+        elif stats["attempts"] == 0:
+            print(
+                f"{source.upper()} E2E GROUP UNTESTED ({proto.upper()}): "
+                "time/attempt budget exhausted before first candidate."
             )
         else:
             failed_groups.add((source, proto))
@@ -2330,16 +2382,16 @@ def check_fleet_drop_safety(
 
 
 def compute_server_score(server: dict) -> int:
-    """Compute a 0-100 quality score from latency, jitter/loss stability, rolling uptime, E2E speed, and throughput."""
+    """Compute a 0-100 quality score balancing rolling uptime (30), runner RTT (25), E2E verification (15), stability (15), and throughput (15)."""
     ping_ms = server.get("ping_ms")
     if isinstance(ping_ms, (int, float)) and ping_ms > 0:
         if ping_ms <= 50:
-            ping_pts = 35.0
+            ping_pts = 25.0
         elif ping_ms >= MAX_PING_MS:
             ping_pts = 0.0
         else:
             span = max(1.0, float(MAX_PING_MS - 50))
-            ping_pts = 35.0 * (1.0 - (float(ping_ms) - 50.0) / span)
+            ping_pts = 25.0 * (1.0 - (float(ping_ms) - 50.0) / span)
     else:
         ping_pts = 0.0
 
@@ -2352,13 +2404,13 @@ def compute_server_score(server: dict) -> int:
     uptime_pct = float(server.get("uptime_percent", 0.0) or 0.0)
     uptime_checks = int(server.get("uptime_checks", 0) or 0)
     if uptime_checks <= 0:
-        uptime_pts = 15.0
+        uptime_pts = 18.0
     elif uptime_checks < 5:
-        # Smoothly blend from neutral starter score (15 pts) toward observed uptime as samples grow.
+        # Smoothly blend from neutral starter score (18 pts) toward observed uptime (30 pts max) as samples grow.
         weight = uptime_checks / 5.0
-        uptime_pts = 15.0 * (1.0 - weight) + (uptime_pct / 100.0 * 25.0) * weight
+        uptime_pts = 18.0 * (1.0 - weight) + (uptime_pct / 100.0 * 30.0) * weight
     else:
-        uptime_pts = (uptime_pct / 100.0) * 25.0
+        uptime_pts = (uptime_pct / 100.0) * 30.0
 
     if server.get("e2e_verified"):
         handshake_ms = server.get("e2e_handshake_ms")
@@ -2378,10 +2430,10 @@ def compute_server_score(server: dict) -> int:
     measured_down = float(server.get("download_mbps") or 0.0)
     effective_speed = measured_down if measured_down > 0 else float(server.get("speed_mbps", 0.0) or 0.0)
     if effective_speed > 0:
-        speed_pts = min(10.0, (effective_speed / 50.0) * 10.0)
+        speed_pts = min(15.0, (effective_speed / 50.0) * 15.0)
     else:
         # Providers like RiseupVPN do not report advertised CSV Mbps; assign fair baseline.
-        speed_pts = 7.5
+        speed_pts = 9.0
 
     return max(0, min(100, int(round(ping_pts + stability_pts + uptime_pts + e2e_pts + speed_pts))))
 
@@ -2391,14 +2443,16 @@ def apply_history_and_scores(
     prev_history: dict,
     now_unix: int | None = None,
     geo_cache: dict | None = None,
+    untested_ids: set | None = None,
 ) -> dict:
-    """Update rolling uptime history (with rapid-rerun & prune deduplication) and attach uptime & score fields."""
+    """Update rolling uptime history (preserving budget-skipped untested servers) and attach uptime & score fields."""
     ts = int(time.time()) if now_unix is None else int(now_unix)
     window = max(1, int(HISTORY_MAX_RUNS))
     prev_dict = prev_history if isinstance(prev_history, dict) else {}
     prev_servers = prev_dict.get("servers", {}) if isinstance(prev_dict.get("servers"), dict) else {}
     prev_updated = int(prev_dict.get("last_updated_unix", 0) or 0)
     is_rapid_rerun = prev_updated > 0 and 0 <= (ts - prev_updated) < MIN_HISTORY_SAMPLE_INTERVAL_SECONDS
+    skipped_untested = set(untested_ids) if untested_ids else set()
 
     live_ids = {s["id"] for s in servers}
     next_servers = {}
@@ -2428,6 +2482,19 @@ def apply_history_and_scores(
             continue
         old_hist = str(entry.get("h", ""))
         last_down = int(entry.get("last_down_unix", 0) or 0)
+        if sid in skipped_untested:
+            # Healthy server was skipped only because E2E time/attempt budget ran out; do not mark fake '0' outage.
+            preserved_hist = old_hist[-window:]
+            if "1" in preserved_hist:
+                next_entry = {
+                    "h": preserved_hist,
+                    "last_seen_unix": int(entry.get("last_seen_unix", 0) or 0),
+                }
+                if last_down > 0:
+                    next_entry["last_down_unix"] = last_down
+                next_servers[sid] = next_entry
+            continue
+
         already_recorded_by_prune = prev_updated > 0 and last_down > prev_updated and old_hist.endswith("0")
         if already_recorded_by_prune:
             new_hist = old_hist[-window:]
@@ -2727,6 +2794,12 @@ def deduplicate_candidates(raw_candidates):
 
 
 def main():
+    # Step 1: Load prior rolling history and snapshot baseline first so they guide E2E priority & safety guards.
+    history_path = HISTORY_INPUT_PATH or os.environ.get("HISTORY_INPUT_PATH", "")
+    prev_meta_path = PREV_META_PATH or os.environ.get("PREV_META_PATH", "")
+    prev_history = load_uptime_history(history_path)
+    prev_meta = load_previous_snapshot_meta(prev_meta_path)
+
     raw_candidates = []
     source_fetchers = [
         ("VPNGate", fetch_vpngate),
@@ -2770,16 +2843,23 @@ def main():
     live_counts = Counter(s["source"] for s in healthy_servers)
     print(f"Live servers by source: {dict(live_counts)}")
 
-    healthy_servers = run_end_to_end_checks(healthy_servers)
+    # Filter unpublishable and high-latency (> MAX_PING_MS) endpoints BEFORE E2E so E2E budget is never wasted.
+    eligible_servers = filter_max_ping_servers(
+        [server for server in healthy_servers if server.get("_publishable", True)]
+    )
 
-    publishable_servers = filter_max_ping_servers([server for server in healthy_servers if server.get("_publishable", True)])
+    untested_e2e_ids: set[str] = set()
+    publishable_servers = run_end_to_end_checks(
+        eligible_servers,
+        prev_history=prev_history,
+        untested_ids_out=untested_e2e_ids,
+    )
+    publishable_servers = filter_max_ping_servers(
+        [server for server in publishable_servers if server.get("_publishable", True)]
+    )
+
     source_counts = Counter(str(server.get("source", "")).lower() for server in publishable_servers)
     print("Per-source publishable servers: " + ", ".join(f"{label}={source_counts.get(slug, 0)}" for label, slug in (("VPNGate", "vpngate"), ("RiseupVPN", "riseup"))))
-
-    history_path = HISTORY_INPUT_PATH or os.environ.get("HISTORY_INPUT_PATH", "")
-    prev_meta_path = PREV_META_PATH or os.environ.get("PREV_META_PATH", "")
-    prev_history = load_uptime_history(history_path)
-    prev_meta = load_previous_snapshot_meta(prev_meta_path)
 
     safety_ok, safety_message = check_fleet_drop_safety(
         publishable_servers,
@@ -2799,10 +2879,11 @@ def main():
         publishable_servers,
         prev_history,
         geo_cache=updated_geo_cache,
+        untested_ids=untested_e2e_ids,
     )
 
     publishable_servers.sort(
-        key=lambda x: (not x.get("e2e_verified", False), -x.get("score", 0), x["ping_ms"])
+        key=lambda x: (not x.get("e2e_verified", False), -x.get("score", 0), x["ping_ms"], x.get("id", ""))
     )
     write_output_bundle(publishable_servers, OUTPUT_DIR, history_state=next_history)
 

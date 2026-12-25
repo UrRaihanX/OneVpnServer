@@ -578,6 +578,145 @@ class TimeBoundedE2ETests(unittest.TestCase):
         self.assertIn("::error::", stdout.getvalue())
 
 
+class PipelineOrderAuditFixTests(unittest.TestCase):
+    def test_main_filters_max_ping_and_loads_history_before_e2e(self):
+        candidates = [
+            {
+                "ovpn_text": f"client\ndev tun\nproto tcp\nremote 198.51.100.{10 + i} 1194\n",
+                "country": "Japan",
+                "country_code": "JP",
+                "source": "VPNGate",
+                "requires_auth": False,
+            }
+            for i in range(7)
+        ]
+        # Last 2 servers have RTT 950ms (> MAX_PING_MS=800) and must NEVER reach run_end_to_end_checks
+        high_ping_ips = {"198.51.100.15", "198.51.100.16"}
+        e2e_seen_ips = []
+        e2e_seen_history = []
+
+        def fake_health(ip, port, proto, has_tls_key=False):
+            return (True, 950) if ip in high_ping_ips else (True, 45)
+
+        def fake_run_e2e(servers, prev_history=None, untested_ids_out=None):
+            e2e_seen_ips.extend(s["ip"] for s in servers)
+            e2e_seen_history.append(prev_history)
+            for s in servers:
+                s["e2e_verified"] = True
+            return servers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "dist")
+            hist_path = os.path.join(tmp, "prev_history.json")
+            with open(hist_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "max_window": 48,
+                        "last_updated_unix": 1000,
+                        "servers": {"198_51_100_10_1194_tcp": {"h": "11111", "last_seen_unix": 1000}},
+                    },
+                    f,
+                )
+
+            with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=candidates), \
+                 mock.patch.object(fetch_servers, "fetch_riseup", return_value=[]), \
+                 mock.patch.object(fetch_servers, "check_server_health", side_effect=fake_health), \
+                 mock.patch.object(fetch_servers, "run_end_to_end_checks", side_effect=fake_run_e2e), \
+                 mock.patch.object(fetch_servers, "enrich_with_geoip", return_value={}), \
+                 mock.patch.object(fetch_servers, "OUTPUT_DIR", out_dir), \
+                 mock.patch.object(fetch_servers, "MAX_PING_MS", 800), \
+                 mock.patch.dict(os.environ, {"HISTORY_INPUT_PATH": hist_path}, clear=False):
+                rc = fetch_servers.main()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(e2e_seen_ips), 5)
+            self.assertTrue(high_ping_ips.isdisjoint(e2e_seen_ips))
+            self.assertIsInstance(e2e_seen_history[0], dict)
+            self.assertIn("198_51_100_10_1194_tcp", e2e_seen_history[0].get("servers", {}))
+
+    def test_e2e_prioritizes_proven_high_uptime_servers_and_preserves_untested_history(self):
+        flapping = {
+            "id": "198_51_100_10_1194_tcp",
+            "ip": "198.51.100.10",
+            "port": 1194,
+            "protocol": "tcp",
+            "source": "VPNGate",
+            "ping_ms": 80,
+            "_publishable": True,
+            "_has_tls_key": False,
+            "_ovpn_text": "client\ndev tun\nproto tcp\nremote 198.51.100.10 1194\n",
+        }
+        proven_stable = {
+            **flapping,
+            "id": "198_51_100_11_1194_tcp",
+            "ip": "198.51.100.11",
+            "ping_ms": 140,
+        }
+        budget_skipped = {
+            **flapping,
+            "id": "198_51_100_12_1194_tcp",
+            "ip": "198.51.100.12",
+            "ping_ms": 160,
+        }
+        prev_history = {
+            "max_window": 48,
+            "last_updated_unix": 1000,
+            "servers": {
+                flapping["id"]: {"h": "1000", "last_seen_unix": 400, "last_down_unix": 1000},
+                proven_stable["id"]: {"h": "1" * 20, "last_seen_unix": 1000},
+                budget_skipped["id"]: {"h": "11111", "last_seen_unix": 1000},
+            },
+        }
+        untested = set()
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_WORKERS", 1), \
+             mock.patch.object(fetch_servers, "E2E_MAX_TESTS_PER_GROUP", 1), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
+             mock.patch.object(fetch_servers, "run_openvpn_end_to_end", return_value=(True, "verified")):
+            verified = fetch_servers.run_end_to_end_checks(
+                [flapping, proven_stable, budget_skipped],
+                prev_history=prev_history,
+                untested_ids_out=untested,
+            )
+
+        self.assertEqual([s["id"] for s in verified], [proven_stable["id"]])
+        self.assertIn(budget_skipped["id"], untested)
+
+        next_hist = fetch_servers.apply_history_and_scores(
+            verified,
+            prev_history,
+            now_unix=2800,
+            untested_ids=untested,
+        )
+        # Budget-skipped healthy server must keep "11111" without a fake "0" downtime bit
+        self.assertEqual(next_hist["servers"][budget_skipped["id"]]["h"], "11111")
+
+    def test_score_rebalance_prevents_us_runner_ping_from_beating_stable_fast_asian_server(self):
+        us_flapping_slow = {
+            "ping_ms": 45,
+            "uptime_percent": 40.0,
+            "uptime_checks": 20,
+            "download_mbps": 5.0,
+            "e2e_verified": True,
+            "e2e_handshake_ms": 2000,
+        }
+        asia_stable_fast = {
+            "ping_ms": 580,
+            "uptime_percent": 100.0,
+            "uptime_checks": 48,
+            "download_mbps": 50.0,
+            "e2e_verified": True,
+            "e2e_handshake_ms": 2000,
+        }
+        self.assertGreater(
+            fetch_servers.compute_server_score(asia_stable_fast),
+            fetch_servers.compute_server_score(us_flapping_slow),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
 
