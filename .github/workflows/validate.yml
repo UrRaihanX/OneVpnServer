@@ -26,7 +26,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Compile Python modules
-        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py prune_dead_servers.py
+        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py prune_dead_servers.py rollback_data.py
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Run Cloudflare Worker unit tests

@@ -11,6 +11,7 @@ concurrency:
 
 jobs:
   prune:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -91,7 +92,7 @@ jobs:
           MANIFEST_SIGNING_PRIVATE_KEY: ${{ secrets.MANIFEST_SIGNING_PRIVATE_KEY }}
         run: python3 sign_manifest.py dist
 
-      - name: Publish pruned data branch
+      - name: Save data-prev rollback ref and publish pruned data branch
         if: steps.prune_step.outputs.needs_publish == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -108,20 +109,41 @@ jobs:
           git commit -m "Auto-prune ${REMOVED} dead server(s) (${REMAINING} live)"
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
+          if GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            git fetch origin data --depth=1 2>/dev/null; then
+            if git cat-file -e FETCH_HEAD:servers_meta.json 2>/dev/null && git cat-file -e FETCH_HEAD:servers_meta.json.sig 2>/dev/null; then
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+                git push --force origin FETCH_HEAD:refs/heads/data-prev
+            fi
+          fi
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
             git push --force origin data
 
-      - name: Purge jsDelivr CDN cache for pruned manifests
+      - name: Purge jsDelivr CDN cache for pruned manifests and removed configs
         if: steps.prune_step.outputs.needs_publish == 'true'
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json" || true
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json" || true
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json.sig" || true
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json.sig" || true
+          for target in servers_meta.json.sig servers.json.sig servers_meta.json servers.json; do
+            curl -fsSL --retry 2 --retry-delay 2 --max-time 10 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/${target}" || echo "::warning::jsDelivr purge failed for ${target}"
+          done
+          python3 - <<'PY' | xargs -r -P 8 -I {} curl -fsSL --retry 2 --retry-delay 1 --max-time 10 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/{}" -o /dev/null || true
+          import json
+          import fetch_servers
+          with open("current_data/servers_meta.json", encoding="utf-8") as bf:
+              before = {s.get("config_path", "") for s in json.load(bf).get("servers", []) if isinstance(s, dict)}
+          with open("dist/servers_meta.json", encoding="utf-8") as af:
+              after = {s.get("config_path", "") for s in json.load(af).get("servers", []) if isinstance(s, dict)}
+          for cp in sorted(before - after):
+              if fetch_servers.CONFIG_PATH_RE.match(cp):
+                  print(cp)
+          PY
 
       - name: Sync README dashboard on main after prune
         if: steps.prune_step.outputs.needs_publish == 'true' && github.ref == 'refs/heads/main'
@@ -152,7 +174,8 @@ jobs:
             echo "README push race on attempt ${attempt}; retrying..."
             sleep 2
           done
-          exit 1
+          echo "::warning::README dashboard sync lost push race after 3 attempts; pruned data branch remains live."
+          exit 0
 
       - name: Alert Telegram on large server drop
         if: steps.prune_step.outputs.needs_publish == 'true'

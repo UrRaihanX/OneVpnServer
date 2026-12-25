@@ -370,6 +370,94 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertNotIn("git show origin/data:", content)
         self.assertIn("notify_telegram.py check-stale", content)
 
+    def test_workflows_guard_main_branch_save_rollback_and_purge_removed_configs(self):
+        with open(os.path.join(REPO_ROOT, ".github/workflows/update.yml"), encoding="utf-8") as f:
+            update_wf = f.read()
+        with open(os.path.join(REPO_ROOT, ".github/workflows/prune-dead-servers.yml"), encoding="utf-8") as f:
+            prune_wf = f.read()
+        with open(os.path.join(REPO_ROOT, ".github/workflows/update-readme-dashboard.yml"), encoding="utf-8") as f:
+            readme_wf = f.read()
+
+        # Publish and prune jobs must refuse to force-push production data from non-main branches
+        self.assertIn("needs.collect.outputs.has_bundle == 'true' && github.ref == 'refs/heads/main'", update_wf)
+        self.assertIn("if: github.ref == 'refs/heads/main'", prune_wf)
+
+        # Both publish paths must save previous data snapshot to refs/heads/data-prev before force-pushing data
+        self.assertIn("refs/heads/data-prev", update_wf)
+        self.assertIn("refs/heads/data-prev", prune_wf)
+
+        # Prune workflow must purge removed .ovpn config paths on jsDelivr, not just the 4 manifest files
+        self.assertIn("current_data/servers_meta.json", prune_wf)
+        self.assertIn("purge.jsdelivr.net", prune_wf)
+
+        # README dashboard sync workflow must retry push races, and post-publish README sync must not fail data publish
+        self.assertIn("for attempt in 1 2 3", readme_wf)
+        self.assertNotIn("sleep 2\n          done\n          exit 1", update_wf)
+        self.assertNotIn("sleep 2\n          done\n          exit 1", prune_wf)
+
+
+class RollbackDataTests(unittest.TestCase):
+    def test_verify_rollback_snapshot_validates_signatures_and_builds_purge_urls(self):
+        import rollback_data
+        key = Ed25519PrivateKey.generate()
+        seed_b64 = base64.b64encode(
+            key.private_bytes(
+                serialization.Encoding.Raw,
+                serialization.PrivateFormat.Raw,
+                serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        pub_pem = key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+
+        sid = "198_51_100_10_1194_udp"
+        rec = {
+            "id": sid,
+            "ip": "198.51.100.10",
+            "port": 1194,
+            "protocol": "udp",
+            "country": "Japan",
+            "country_code": "JP",
+            "flag_emoji": "🇯🇵",
+            "flag_url": "",
+            "isp": "Test",
+            "ping_ms": 25,
+            "speed_mbps": 10.0,
+            "source": "VPNGate",
+            "_publishable": True,
+            "username": "vpn",
+            "password": "vpn",
+            "config_path": f"configs/{sid}.ovpn",
+            "config_url": f"{fetch_servers.CDN_BASE_URL}/configs/{sid}.ovpn",
+            "e2e_verified": True,
+            "_ovpn_text": "client\ndev tun\nproto udp\nremote 198.51.100.10 1194\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_dir = os.path.join(tmp, "snap")
+            fetch_servers.write_output_bundle([rec], snap_dir)
+
+            # Unsigned snapshot must be rejected by rollback verifier
+            with self.assertRaises(FileNotFoundError):
+                rollback_data.verify_rollback_snapshot(snap_dir, min_servers=1)
+
+            sign_manifest.sign_bundle(snap_dir, seed_b64)
+            info = rollback_data.verify_rollback_snapshot(snap_dir, min_servers=1, public_key_raw=pub_pem)
+            self.assertEqual(info["total_servers"], 1)
+            self.assertTrue(info["signature_cryptographically_verified"])
+
+            urls = rollback_data.build_purge_urls(snap_dir, repo="UrRaihanX/OneVpnServer", branch="data")
+            self.assertIn("https://purge.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/servers_meta.json", urls)
+            self.assertIn("https://purge.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/servers_meta.json.sig", urls)
+            self.assertIn(f"https://purge.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/configs/{sid}.ovpn", urls)
+
+            # Tampering with servers_meta.json after signing must fail cryptographic verification
+            with open(os.path.join(snap_dir, "servers_meta.json"), "ab") as f:
+                f.write(b" ")
+            with self.assertRaises(ValueError):
+                rollback_data.verify_rollback_snapshot(snap_dir, min_servers=1, public_key_raw=pub_pem)
+
 
 class TimeBoundedE2ETests(unittest.TestCase):
     def _server(self, source: str, proto: str, idx: int):
