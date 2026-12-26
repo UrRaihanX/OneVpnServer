@@ -63,7 +63,7 @@ jobs:
 
       - name: Validate Python syntax
         if: steps.schedule_guard.outputs.should_run == 'true'
-        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py prune_dead_servers.py rollback_data.py
+        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py prune_dead_servers.py rollback_data.py onevpn_core/*.py
 
       - name: Run unit tests
         if: steps.schedule_guard.outputs.should_run == 'true'
