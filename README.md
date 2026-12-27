@@ -30,23 +30,23 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>93</h1>
+      <h1>92</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TOTAL COUNTRIES</b></sub><br/>
-      <h1>8</h1>
+      <h1>7</h1>
       <sub>Server locations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
       <h1>21</h1>
-      <sub>22.6% of total</sub>
+      <sub>22.8% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>72</h1>
-      <sub>77.4% of total</sub>
+      <h1>71</h1>
+      <sub>77.2% of total</sub>
     </td>
   </tr>
 </table>
@@ -66,15 +66,14 @@ The table below shows how the current server collection is distributed across co
 | 5 | 🇳🇱 The Netherlands | **4** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 6 | 🇺🇸 United States | **4** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 7 | 🇹🇭 Thailand | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 8 | 🇷🇺 Russia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 72 | 77.4% |
-| 🔵 **UDP** | 21 | 22.6% |
-| **Total** | **93** | **100%** |
+| 🟣 **TCP** | 71 | 77.2% |
+| 🔵 **UDP** | 21 | 22.8% |
+| **Total** | **92** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
