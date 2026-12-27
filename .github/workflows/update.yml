@@ -97,6 +97,7 @@ jobs:
           DATA_BRANCH: data
           HISTORY_INPUT_PATH: prev_history.json
           PREV_META_PATH: prev_meta.json
+          PUBLICVPNLIST_API_KEY: ${{ secrets.PUBLICVPNLIST_API_KEY }}
         run: python fetch_servers.py
 
       - name: Check generated bundle

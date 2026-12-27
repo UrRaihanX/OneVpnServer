@@ -31,6 +31,7 @@ class ModularArchitectureTests(unittest.TestCase):
         self.assertTrue(hasattr(loaded["onevpn_core.ovpn"], "patch_ovpn_config"))
         self.assertTrue(hasattr(loaded["onevpn_core.providers"], "fetch_vpngate"))
         self.assertTrue(hasattr(loaded["onevpn_core.providers"], "fetch_riseup"))
+        self.assertTrue(hasattr(loaded["onevpn_core.providers"], "fetch_publicvpnlist"))
         self.assertTrue(hasattr(loaded["onevpn_core.probing"], "measure_endpoint_quality"))
         self.assertTrue(hasattr(loaded["onevpn_core.geoip"], "enrich_with_geoip"))
         self.assertTrue(hasattr(loaded["onevpn_core.e2e"], "run_end_to_end_checks"))

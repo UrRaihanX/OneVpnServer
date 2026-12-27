@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import time
 
-from .config import CDN_BASE_URL, CONFIG_PATH_RE
+from .config import APPROVED_SOURCES, CDN_BASE_URL, CONFIG_PATH_RE
 from .probing import filter_max_ping_servers
 
 
@@ -62,7 +62,7 @@ def validate_output_bundle(
     seen_paths = set()
     for srv in meta_servers:
         src = str(srv.get("source", "")).strip().lower()
-        if src not in {"vpngate", "riseup"}:
+        if src not in APPROVED_SOURCES:
             raise ValueError(f"Non-approved source in bundle: {srv.get('source')!r}")
         if require_e2e_verified and srv.get("e2e_verified") is not True:
             raise ValueError(f"Unverified server {srv.get('id')!r} rejected under require_e2e_verified")
@@ -91,7 +91,7 @@ def write_output_bundle(healthy_servers: list, output_dir: str, history_state: d
     healthy_servers = filter_max_ping_servers(healthy_servers)
     for server in healthy_servers:
         source = str(server.get("source", "")).strip().lower()
-        if source not in {"vpngate", "riseup"}:
+        if source not in APPROVED_SOURCES:
             raise ValueError(
                 f"Refusing to publish non-approved/private source: {server.get('source', 'unknown')}"
             )

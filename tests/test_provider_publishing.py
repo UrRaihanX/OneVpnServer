@@ -14,17 +14,21 @@ class ProviderPublishingTests(unittest.TestCase):
     def test_provider_ids_do_not_collide(self):
         endpoint=("198.51.100.10",1194,"udp")
         ids={fetch_servers.make_server_id(*endpoint,source=x) for x in
-             ("vpngate","riseup")}
-        self.assertEqual(len(ids),2)
+             ("vpngate","riseup","publicvpnlist")}
+        self.assertEqual(len(ids),3)
 
     def test_publish_approved_sources(self):
-        records=[self.record("vpngate"),self.record("riseup",ip="198.51.100.11")]
+        records=[
+            self.record("vpngate"),
+            self.record("riseup",ip="198.51.100.11"),
+            self.record("publicvpnlist",ip="198.51.100.12"),
+        ]
         with tempfile.TemporaryDirectory() as temp:
             out=os.path.join(temp,"dist"); fetch_servers.write_output_bundle(records,out)
             with open(os.path.join(out,"servers_meta.json"),encoding="utf-8") as f: payload=json.load(f)
             self.assertEqual({x["source"].lower() for x in payload["servers"]},
-              {"vpngate","riseup"})
-            self.assertEqual(payload["total_servers"],2)
+              {"vpngate","riseup","publicvpnlist"})
+            self.assertEqual(payload["total_servers"],3)
 
     def test_calyx_and_scraped_sources_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

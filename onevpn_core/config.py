@@ -110,5 +110,14 @@ GEO_MAX_RETRIES = int(os.environ.get("GEO_MAX_RETRIES", "4"))
 GEO_MIN_INTERVAL = float(os.environ.get("GEO_MIN_INTERVAL", "4.2"))
 
 MAX_OVPN_BYTES = 256 * 1024
+APPROVED_SOURCES = frozenset({"vpngate", "riseup", "publicvpnlist"})
 SHARED_INFRA_SOURCES = frozenset({"riseup"})
 CONFIG_PATH_RE = re.compile(r"^configs/[A-Za-z0-9._-]+\.ovpn$")
+
+PUBLICVPNLIST_API_BASE = os.environ.get(
+    "PUBLICVPNLIST_API_BASE", "https://publicvpnlist.com/api/v1"
+).rstrip("/")
+PUBLICVPNLIST_MAX_PAGES = int(os.environ.get("PUBLICVPNLIST_MAX_PAGES", "5"))
+PUBLICVPNLIST_MAX_SERVERS = int(os.environ.get("PUBLICVPNLIST_MAX_SERVERS", "45"))
+PUBLICVPNLIST_TIMEOUT_SECONDS = float(os.environ.get("PUBLICVPNLIST_TIMEOUT_SECONDS", "20"))
+

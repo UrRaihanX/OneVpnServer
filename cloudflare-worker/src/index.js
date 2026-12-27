@@ -144,6 +144,7 @@ export function formatStatusReport(meta, updateRuns, pruneRuns, nowMs = Date.now
   const total = servers.length;
   const vpngate = servers.filter(s => String(s.source || "").toLowerCase() === "vpngate").length;
   const riseup = servers.filter(s => String(s.source || "").toLowerCase() === "riseup").length;
+  const publicvpnlist = servers.filter(s => String(s.source || "").toLowerCase() === "publicvpnlist").length;
   const tcp = servers.filter(s => String(s.protocol || "").toLowerCase() === "tcp").length;
   const udp = servers.filter(s => String(s.protocol || "").toLowerCase() === "udp").length;
   const verified = servers.filter(s => s.e2e_verified === true).length;
@@ -166,7 +167,7 @@ export function formatStatusReport(meta, updateRuns, pruneRuns, nowMs = Date.now
   const lines = [
     "OneVPN Live Server Status",
     `Total Live Servers: ${total} (${countries} countries)`,
-    `Sources: VPNGate=${vpngate}, RiseupVPN=${riseup}`,
+    `Sources: VPNGate=${vpngate}, RiseupVPN=${riseup}, PublicVPNList=${publicvpnlist}`,
     `Protocols: TCP=${tcp}, UDP=${udp}`,
     `E2E Verified: ${verified}/${total}`,
     `Data Age: ${ageStr}`,
