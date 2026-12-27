@@ -93,6 +93,7 @@ jobs:
         if: steps.schedule_guard.outputs.should_run == 'true'
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OUTPUT_DIR: dist
           DATA_BRANCH: data
           HISTORY_INPUT_PATH: prev_history.json

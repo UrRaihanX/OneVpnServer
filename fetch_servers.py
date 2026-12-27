@@ -5,8 +5,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import timezone
+import gzip
 import hashlib
-from io import StringIO
+from io import BytesIO, StringIO
 import ipaddress
 import json
 import math
@@ -17,11 +18,13 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
 import types
 from urllib.parse import quote, urlparse
+import zipfile
 
 from cryptography import x509
 import requests

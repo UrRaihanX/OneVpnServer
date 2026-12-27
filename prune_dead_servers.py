@@ -182,7 +182,12 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             "removed_config_paths": removed_config_paths,
         }
 
-    sort_key = lambda x: (not x.get("e2e_verified", False), -x.get("score", 0), x.get("ping_ms", 999999))
+    sort_key = lambda x: (
+        not x.get("e2e_verified", False),
+        -x.get("score", 0),
+        x.get("ping_ms", 999999),
+        x.get("id", ""),
+    )
     kept_meta.sort(key=sort_key)
     kept_full.sort(key=sort_key)
     kept_full_by_id = {s.get("id"): s for s in kept_full}

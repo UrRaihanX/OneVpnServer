@@ -117,7 +117,18 @@ CONFIG_PATH_RE = re.compile(r"^configs/[A-Za-z0-9._-]+\.ovpn$")
 PUBLICVPNLIST_API_BASE = os.environ.get(
     "PUBLICVPNLIST_API_BASE", "https://publicvpnlist.com/api/v1"
 ).rstrip("/")
+PUBLICVPNLIST_EXPORT_URL = os.environ.get(
+    "PUBLICVPNLIST_EXPORT_URL", "https://publicvpnlist.com/exports/openvpn-latest.json"
+).strip()
 PUBLICVPNLIST_MAX_PAGES = int(os.environ.get("PUBLICVPNLIST_MAX_PAGES", "5"))
-PUBLICVPNLIST_MAX_SERVERS = int(os.environ.get("PUBLICVPNLIST_MAX_SERVERS", "45"))
+PUBLICVPNLIST_MAX_SERVERS = int(os.environ.get("PUBLICVPNLIST_MAX_SERVERS", "120"))
+PUBLICVPNLIST_MAX_ARCHIVE_BYTES = int(os.environ.get("PUBLICVPNLIST_MAX_ARCHIVE_BYTES", str(25 * 1024 * 1024)))
+PUBLICVPNLIST_RESOLVE_GITHUB_SOURCES = (
+    os.environ.get("PUBLICVPNLIST_RESOLVE_GITHUB_SOURCES", "1").strip().lower() not in {"0", "false", "no"}
+)
+PUBLICVPNLIST_ONLY_VERIFIED_MATCHES = (
+    os.environ.get("PUBLICVPNLIST_ONLY_VERIFIED_MATCHES", "0").strip().lower() in {"1", "true", "yes"}
+)
 PUBLICVPNLIST_TIMEOUT_SECONDS = float(os.environ.get("PUBLICVPNLIST_TIMEOUT_SECONDS", "20"))
+
 
