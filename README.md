@@ -30,23 +30,23 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>80</h1>
+      <h1>84</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TOTAL COUNTRIES</b></sub><br/>
-      <h1>7</h1>
+      <h1>8</h1>
       <sub>Server locations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>16</h1>
-      <sub>20.0% of total</sub>
+      <h1>20</h1>
+      <sub>23.8% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
       <h1>64</h1>
-      <sub>80.0% of total</sub>
+      <sub>76.2% of total</sub>
     </td>
   </tr>
 </table>
@@ -59,21 +59,22 @@ The table below shows how the current server collection is distributed across co
 
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
-| 1 | 🇰🇷 South Korea | **28** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇯🇵 Japan | **21** | `▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱` |
-| 3 | 🇫🇷 France | **18** | `▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱` |
-| 4 | 🇨🇦 Canada | **4** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 5 | 🇳🇱 The Netherlands | **4** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 6 | 🇺🇸 United States | **4** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 7 | 🇹🇭 Thailand | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 1 | 🇯🇵 Japan | **25** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
+| 2 | 🇫🇷 France | **18** | `▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱` |
+| 3 | 🇰🇷 South Korea | **15** | `▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱` |
+| 4 | 🇰🇷 Korea Republic of | **12** | `▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱` |
+| 5 | 🇨🇦 Canada | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 6 | 🇳🇱 The Netherlands | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 7 | 🇺🇸 United States | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 8 | 🇹🇭 Thailand | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 64 | 80.0% |
-| 🔵 **UDP** | 16 | 20.0% |
-| **Total** | **80** | **100%** |
+| 🟣 **TCP** | 64 | 76.2% |
+| 🔵 **UDP** | 20 | 23.8% |
+| **Total** | **84** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
