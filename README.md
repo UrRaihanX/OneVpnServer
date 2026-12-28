@@ -30,23 +30,23 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>79</h1>
+      <h1>76</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TOTAL COUNTRIES</b></sub><br/>
-      <h1>10</h1>
+      <h1>9</h1>
       <sub>Server locations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>22</h1>
-      <sub>27.8% of total</sub>
+      <h1>21</h1>
+      <sub>27.6% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>57</h1>
-      <sub>72.2% of total</sub>
+      <h1>55</h1>
+      <sub>72.4% of total</sub>
     </td>
   </tr>
 </table>
@@ -59,24 +59,23 @@ The table below shows how the current server collection is distributed across co
 
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
-| 1 | 🇯🇵 Japan | **23** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
+| 1 | 🇯🇵 Japan | **22** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
 | 2 | 🇫🇷 France | **18** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱` |
-| 3 | 🇰🇷 Korea Republic of | **12** | `▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱` |
+| 3 | 🇰🇷 Korea Republic of | **11** | `▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱` |
 | 4 | 🇰🇷 South Korea | **11** | `▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱` |
 | 5 | 🇨🇦 Canada | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 6 | 🇳🇱 The Netherlands | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 7 | 🇺🇸 United States | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 8 | 🇧🇾 Belarus | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 9 | 🇮🇩 Indonesia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 10 | 🇻🇳 Vietnam | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 9 | 🇻🇳 Vietnam | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 57 | 72.2% |
-| 🔵 **UDP** | 22 | 27.8% |
-| **Total** | **79** | **100%** |
+| 🟣 **TCP** | 55 | 72.4% |
+| 🔵 **UDP** | 21 | 27.6% |
+| **Total** | **76** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
