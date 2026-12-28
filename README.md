@@ -30,7 +30,7 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>80</h1>
+      <h1>79</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
@@ -41,12 +41,12 @@ A simple, community-driven collection of OpenVPN server configurations from mult
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
       <h1>17</h1>
-      <sub>21.2% of total</sub>
+      <sub>21.5% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>63</h1>
-      <sub>78.8% of total</sub>
+      <h1>62</h1>
+      <sub>78.5% of total</sub>
     </td>
   </tr>
 </table>
@@ -60,7 +60,7 @@ The table below shows how the current server collection is distributed across co
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
 | 1 | 🇰🇷 South Korea | **24** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇯🇵 Japan | **22** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱` |
+| 2 | 🇯🇵 Japan | **21** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱` |
 | 3 | 🇫🇷 France | **18** | `▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱` |
 | 4 | 🇺🇸 United States | **7** | `▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱` |
 | 5 | 🇨🇦 Canada | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
@@ -71,9 +71,9 @@ The table below shows how the current server collection is distributed across co
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 63 | 78.8% |
-| 🔵 **UDP** | 17 | 21.2% |
-| **Total** | **80** | **100%** |
+| 🟣 **TCP** | 62 | 78.5% |
+| 🔵 **UDP** | 17 | 21.5% |
+| **Total** | **79** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
