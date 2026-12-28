@@ -30,23 +30,23 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>84</h1>
+      <h1>77</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TOTAL COUNTRIES</b></sub><br/>
-      <h1>10</h1>
+      <h1>8</h1>
       <sub>Server locations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>19</h1>
-      <sub>22.6% of total</sub>
+      <h1>18</h1>
+      <sub>23.4% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>65</h1>
-      <sub>77.4% of total</sub>
+      <h1>59</h1>
+      <sub>76.6% of total</sub>
     </td>
   </tr>
 </table>
@@ -59,24 +59,22 @@ The table below shows how the current server collection is distributed across co
 
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
-| 1 | 🇯🇵 Japan | **23** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇰🇷 South Korea | **21** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱` |
-| 3 | 🇫🇷 France | **18** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱` |
-| 4 | 🇻🇳 Vietnam | **6** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 1 | 🇯🇵 Japan | **21** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
+| 2 | 🇫🇷 France | **18** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱` |
+| 3 | 🇰🇷 Korea Republic of | **12** | `▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱` |
+| 4 | 🇰🇷 South Korea | **11** | `▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱` |
 | 5 | 🇨🇦 Canada | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 6 | 🇳🇱 The Netherlands | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 7 | 🇺🇸 United States | **4** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 8 | 🇹🇭 Thailand | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 9 | 🇲🇲 Myanmar | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 10 | 🇳🇿 New Zealand | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 8 | 🇹🇭 Thailand | **3** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 65 | 77.4% |
-| 🔵 **UDP** | 19 | 22.6% |
-| **Total** | **84** | **100%** |
+| 🟣 **TCP** | 59 | 76.6% |
+| 🔵 **UDP** | 18 | 23.4% |
+| **Total** | **77** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
