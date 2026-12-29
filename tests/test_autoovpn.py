@@ -145,6 +145,30 @@ class AutoOVPNProviderTests(unittest.TestCase):
         fetch_servers.apply_geo(srv, {"country": "Japan", "countryCode": ""})
         self.assertEqual(srv["country_code"], "JP")
 
+    def test_geoip_single_ip_circuit_breaker_cascades_to_https(self):
+        servers = [
+            {"ip": f"93.184.216.{10 + i}", "country": "Unknown", "country_code": "XX", "geo_ok": False}
+            for i in range(6)
+        ]
+        https_row = {
+            "status": "success",
+            "country": "United States",
+            "countryCode": "US",
+            "continent": "North America",
+            "continentCode": "NA",
+            "_geo_source": "ipwho.is",
+        }
+        with mock.patch.object(fetch_servers, "post_geo_batch", return_value=(None, {})), \
+             mock.patch.object(fetch_servers, "fetch_ipapi_single", return_value=(None, {})) as single_mock, \
+             mock.patch.object(fetch_servers, "fetch_https_geo_single", return_value=https_row) as https_mock, \
+             mock.patch.object(fetch_servers, "GEO_SINGLE_MIN_INTERVAL", 0.0), \
+             mock.patch.object(fetch_servers, "GEO_MIN_INTERVAL", 0.0):
+            fetch_servers.enrich_with_geoip(servers, geo_cache={}, now_unix=1_700_000_000, provider="ip-api")
+
+        self.assertEqual(single_mock.call_count, 2)
+        self.assertEqual(https_mock.call_count, 6)
+        self.assertTrue(all(s["geo_ok"] and s["country_code"] == "US" for s in servers))
+
 
 if __name__ == "__main__":
     unittest.main()

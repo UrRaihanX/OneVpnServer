@@ -42,7 +42,7 @@ def post_geo_batch(payload: list):
     """POST one batch to ip-api. Retries on 429/network errors. Returns (rows, headers) or (None, {})."""
     for attempt in range(GEO_MAX_RETRIES):
         try:
-            res = requests.post(GEO_URL, params={"fields": GEO_FIELDS}, json=payload, timeout=20)
+            res = requests.post(GEO_URL, params={"fields": GEO_FIELDS}, json=payload, timeout=(6, 15))
         except requests.RequestException as exc:
             print(f"GeoIP request error (attempt {attempt + 1}): {exc}")
             time.sleep(2 * (attempt + 1))
@@ -73,10 +73,10 @@ def fetch_ipapi_single(ip: str) -> tuple[dict | None, dict]:
     url = GEO_SINGLE_URL.format(ip=quote(ip, safe=""))
     for attempt in range(2):
         try:
-            res = requests.get(url, params={"fields": GEO_FIELDS}, headers=HEADERS, timeout=15)
+            res = requests.get(url, params={"fields": GEO_FIELDS}, headers=HEADERS, timeout=(5, 10))
         except requests.RequestException:
             if attempt == 0:
-                time.sleep(2)
+                time.sleep(1)
                 continue
             return None, {}
         if res.status_code == 429 and attempt == 0:
@@ -332,6 +332,7 @@ def enrich_with_geoip(
         unique_ips = sorted({s["ip"] for s in target_servers})
         resolved_by_ip = {}
         last_single = 0.0
+        consecutive_failures = 0
         for ip in unique_ips:
             gap = GEO_SINGLE_MIN_INTERVAL - (time.monotonic() - last_single)
             if last_single and gap > 0:
@@ -341,6 +342,15 @@ def enrich_with_geoip(
             if geo and geo.get("status") == "success":
                 resolved_by_ip[ip] = geo
                 next_cache[ip] = {"ts": now, "row": geo}
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+                if consecutive_failures >= 2:
+                    print(
+                        f"GeoIP ip-api.com single-IP endpoint failed {consecutive_failures} consecutive times; "
+                        "aborting single-IP fallback to cascade directly to encrypted HTTPS."
+                    )
+                    break
             if headers and _header_int(headers, "X-Rl", 1) <= 0:
                 time.sleep(min(_header_int(headers, "X-Ttl", 5) + 1, 65))
 
