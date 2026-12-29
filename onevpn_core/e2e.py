@@ -126,11 +126,12 @@ def run_tunnel_speedtest(
 ) -> tuple[float | None, float | None]:
     """Run lightweight Download and Upload HTTPS speedtest bound directly to the VPN TUN interface."""
     timeout_sec = max(4, int(E2E_SPEEDTEST_TIMEOUT_SECONDS))
-    sub_timeout = timeout_sec + 5
+    cmd_timeout = timeout_sec + 2
+    sub_timeout = cmd_timeout + 6
     base_cmd = (
-        ["sudo", "curl", "-4", "--interface", tun_device]
+        ["sudo", "timeout", "-k", "3", str(cmd_timeout), "curl", "-4", "--interface", tun_device]
         if isolated_tun
-        else ["curl", "-4"]
+        else ["timeout", "-k", "3", str(cmd_timeout), "curl", "-4"]
     ) + [
         "--resolve", f"{E2E_SPEEDTEST_HOST}:443:{speed_ip}",
         "--noproxy", "*", "--silent", "--show-error",
@@ -366,9 +367,9 @@ def run_openvpn_end_to_end(item: dict):
                 )
 
             curl_cmd = (
-                ["sudo", "curl", "-4", "--interface", tun_device]
+                ["sudo", "timeout", "-k", "3", "14", "curl", "-4", "--interface", tun_device]
                 if isolated_tun
-                else ["curl", "-4"]
+                else ["timeout", "-k", "3", "14", "curl", "-4"]
             ) + [
                 "--resolve", f"api.ipify.org:443:{route_ip}",
                 "--noproxy", "*", "--fail", "--silent", "--show-error",
@@ -378,7 +379,7 @@ def run_openvpn_end_to_end(item: dict):
             egress_start = time.monotonic()
             egress = subprocess.run(
                 curl_cmd,
-                capture_output=True, text=True, timeout=15, env=safe_env,
+                capture_output=True, text=True, timeout=20, env=safe_env,
             )
             e2e_ping_ms = max(1, int((time.monotonic() - egress_start) * 1000))
             if egress.returncode != 0:
@@ -501,13 +502,19 @@ def run_openvpn_end_to_end(item: dict):
                     except Exception:
                         pass
             try:
-                openvpn_pid = ""
+                pids_to_kill = []
                 if os.path.exists(pid_path):
                     with open(pid_path, "r", encoding="utf-8") as handle:
                         openvpn_pid = handle.read().strip()
-                if openvpn_pid.isdigit():
+                    if openvpn_pid.isdigit():
+                        pids_to_kill.append(openvpn_pid)
+                if process and process.poll() is None:
+                    proc_pid = str(process.pid)
+                    if proc_pid not in pids_to_kill:
+                        pids_to_kill.append(proc_pid)
+                if pids_to_kill:
                     subprocess.run(
-                        ["sudo", "kill", "-TERM", openvpn_pid],
+                        ["sudo", "kill", "-TERM", *pids_to_kill],
                         capture_output=True, timeout=5,
                     )
                     if process and process.poll() is None:
@@ -515,20 +522,22 @@ def run_openvpn_end_to_end(item: dict):
                             process.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             subprocess.run(
-                                ["sudo", "kill", "-KILL", openvpn_pid],
+                                ["sudo", "kill", "-KILL", *pids_to_kill],
                                 capture_output=True, timeout=5,
                             )
-                            process.wait(timeout=5)
-                elif process and process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
+                            try:
+                                process.wait(timeout=5)
+                            except Exception:
+                                pass
             except Exception:
                 if process and process.poll() is None:
-                    process.kill()
+                    try:
+                        subprocess.run(
+                            ["sudo", "kill", "-KILL", str(process.pid)],
+                            capture_output=True, timeout=5,
+                        )
+                    except Exception:
+                        pass
                     try:
                         process.wait(timeout=2)
                     except Exception:

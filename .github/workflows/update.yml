@@ -92,6 +92,7 @@ jobs:
       - name: Fetch and Check VPN Servers
         if: steps.schedule_guard.outputs.should_run == 'true'
         env:
+          PYTHONUNBUFFERED: "1"
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OUTPUT_DIR: dist
