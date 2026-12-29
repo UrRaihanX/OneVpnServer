@@ -1,32 +1,25 @@
-"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, and PublicVPNList API/Export)."""
+"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, and AutoOVPN 9xN/auto-ovpn)."""
 
 import base64
-from collections import Counter
 import csv
 import gzip
-import hashlib
 from io import BytesIO, StringIO
 import ipaddress
 import os
 import re
 import tarfile
-import time
 from urllib.parse import urlparse
 import zipfile
 import requests
 
 from .config import (
+    AUTOOVPN_MAX_ARCHIVE_BYTES,
+    AUTOOVPN_MAX_SERVERS,
+    AUTOOVPN_REPO,
+    AUTOOVPN_TIMEOUT_SECONDS,
     HEADERS,
     MAX_OVPN_BYTES,
     PROTO_RE,
-    PUBLICVPNLIST_API_BASE,
-    PUBLICVPNLIST_EXPORT_URL,
-    PUBLICVPNLIST_MAX_ARCHIVE_BYTES,
-    PUBLICVPNLIST_MAX_PAGES,
-    PUBLICVPNLIST_MAX_SERVERS,
-    PUBLICVPNLIST_ONLY_VERIFIED_MATCHES,
-    PUBLICVPNLIST_RESOLVE_GITHUB_SOURCES,
-    PUBLICVPNLIST_TIMEOUT_SECONDS,
     REMOTE_RE,
 )
 from .net import is_routable_ipv4, normalize_country_code
@@ -279,16 +272,6 @@ def fetch_riseup():
     )
 
 
-def _is_publicvpnlist_host(url: str) -> bool:
-    host = (urlparse(str(url or "").strip()).hostname or "").strip().lower()
-    return host == "publicvpnlist.com" or host.endswith(".publicvpnlist.com")
-
-
-def _clean_country_name(raw_name: str | None) -> str:
-    cleaned = re.sub(r"\s*\(LOCAL Name:[^)]*\)", "", str(raw_name or "")).strip()
-    return cleaned or "Unknown"
-
-
 def _normalize_ovpn_remote_port(text: str) -> str:
     """Ensure separate `remote <host>` + `port <N>` lines are normalized to `remote <host> <N>`."""
     if not isinstance(text, str) or REMOTE_RE.search(text):
@@ -354,21 +337,23 @@ def _detect_ovpn_auth(ovpn_text: str, upstream_name: str = "") -> tuple[bool, st
         or "vpngate" in lower_upstream
         or "autoovpn" in lower_upstream
     )
-    if is_softether_vpngate:
-        return True, "vpn", "vpn"
-    if has_active_auth:
+    if is_softether_vpngate or has_active_auth:
         return True, "vpn", "vpn"
     return False, "", ""
 
 
-def _extract_github_owner_repo(url: str | None) -> tuple[str, str] | None:
-    parsed = urlparse(str(url or "").strip())
-    if parsed.scheme != "https":
+def _parse_github_repo_spec(repo_spec: str) -> tuple[str, str] | None:
+    raw = str(repo_spec or "").strip()
+    if not raw:
         return None
-    host = (parsed.hostname or "").strip().lower()
-    if host not in {"github.com", "www.github.com", "raw.githubusercontent.com", "codeload.github.com"}:
-        return None
-    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if raw.startswith("https://"):
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").strip().lower()
+        if host not in {"github.com", "www.github.com"}:
+            return None
+        parts = [p for p in parsed.path.strip("/").split("/") if p]
+    else:
+        parts = [p for p in raw.strip("/").split("/") if p]
     if len(parts) < 2:
         return None
     owner = parts[0].strip()
@@ -479,7 +464,6 @@ def _extract_ovpn_entries_from_bytes(
                         is_dir = info.is_dir() if hasattr(info, "is_dir") else info.filename.endswith("/")
                         if is_dir:
                             continue
-                        # Skip UNIX symlinks stored in ZIP external_attr
                         if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                             continue
                         member_name = info.filename.replace("\\", "/").lstrip("/")
@@ -488,7 +472,7 @@ def _extract_ovpn_entries_from_bytes(
                         is_ovpn_candidate = lower_member.endswith((".ovpn", ".conf"))
                         if not is_ovpn_candidate and not is_nested_archive:
                             continue
-                        member_limit = PUBLICVPNLIST_MAX_ARCHIVE_BYTES if is_nested_archive else MAX_OVPN_BYTES
+                        member_limit = AUTOOVPN_MAX_ARCHIVE_BYTES if is_nested_archive else MAX_OVPN_BYTES
                         if info.file_size > member_limit or (state["bytes"] + info.file_size) > max_total_bytes:
                             continue
                         with zf.open(info, "r") as mf:
@@ -504,7 +488,7 @@ def _extract_ovpn_entries_from_bytes(
         if is_gzip and depth < max_depth:
             try:
                 with gzip.GzipFile(fileobj=BytesIO(blob)) as gf:
-                    limit = PUBLICVPNLIST_MAX_ARCHIVE_BYTES
+                    limit = AUTOOVPN_MAX_ARCHIVE_BYTES
                     decompressed = gf.read(limit + 1)
                 if len(decompressed) <= limit and (state["bytes"] + len(decompressed)) <= max_total_bytes:
                     state["bytes"] += len(decompressed)
@@ -559,383 +543,75 @@ def _infer_country_code_from_filename(filename: str) -> str:
     return "XX"
 
 
-def _parse_retry_after_seconds(resp) -> float:
-    raw = ""
-    headers = getattr(resp, "headers", None)
-    if headers:
-        raw = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
-    try:
-        return max(1.0, min(float(raw), 10.0))
-    except (TypeError, ValueError):
-        return 3.0
-
-
-KNOWN_PUBLICVPNLIST_GITHUB_SOURCES = {
-    "autoovpn": ("9xN", "auto-ovpn"),
-}
-
-
-def fetch_publicvpnlist():
-    """Fetch verified OpenVPN servers via PublicVPNList's official export/API v1 and upstream archives.
-
-    Follows the same compliant two-stage pipeline proven in Automated-File-Crawling:
-    1. Fetches the complete verified OpenVPN snapshot from `openvpn-latest.json` (with `/api/v1/servers`
-       pagination fallback) using `Authorization: Bearer $PUBLICVPNLIST_API_KEY`.
-    2. Downloads any direct `config_download_url` links AND resolves public GitHub `.ovpn` archives
-       referenced by PublicVPNList's `source_url` (e.g., `9xN/auto-ovpn`), cross-matching extracted
-       `.ovpn` profiles by `(ip/hostname, port, proto)` and `config_sha256`.
-    """
+def fetch_autoovpn():
+    """Fetch OpenVPN profiles from the public 9xN/auto-ovpn GitHub repository archive."""
     candidates = []
-    api_key = os.environ.get("PUBLICVPNLIST_API_KEY", "").strip()
-    if not api_key:
-        print("PublicVPNList: PUBLICVPNLIST_API_KEY not set; skipping.")
+    repo_spec = str(os.environ.get("AUTOOVPN_REPO", AUTOOVPN_REPO) or "").strip()
+    parsed = _parse_github_repo_spec(repo_spec)
+    if parsed is None:
+        print(f"AutoOVPN: invalid AUTOOVPN_REPO {repo_spec!r}; skipping.")
         return candidates
 
-    api_base = str(os.environ.get("PUBLICVPNLIST_API_BASE", PUBLICVPNLIST_API_BASE) or "").strip().rstrip("/")
-    export_url = str(os.environ.get("PUBLICVPNLIST_EXPORT_URL", PUBLICVPNLIST_EXPORT_URL) or "").strip()
-    max_pages = max(1, int(os.environ.get("PUBLICVPNLIST_MAX_PAGES", str(PUBLICVPNLIST_MAX_PAGES))))
-    max_servers = max(1, int(os.environ.get("PUBLICVPNLIST_MAX_SERVERS", str(PUBLICVPNLIST_MAX_SERVERS))))
+    owner, repo = parsed
+    max_servers = max(1, int(os.environ.get("AUTOOVPN_MAX_SERVERS", str(AUTOOVPN_MAX_SERVERS))))
     max_archive_bytes = max(
         MAX_OVPN_BYTES,
-        int(os.environ.get("PUBLICVPNLIST_MAX_ARCHIVE_BYTES", str(PUBLICVPNLIST_MAX_ARCHIVE_BYTES))),
+        int(os.environ.get("AUTOOVPN_MAX_ARCHIVE_BYTES", str(AUTOOVPN_MAX_ARCHIVE_BYTES))),
     )
-    resolve_github = (
-        os.environ.get(
-            "PUBLICVPNLIST_RESOLVE_GITHUB_SOURCES",
-            "1" if PUBLICVPNLIST_RESOLVE_GITHUB_SOURCES else "0",
-        ).strip().lower()
-        not in {"0", "false", "no"}
-    )
-    only_verified = (
-        os.environ.get(
-            "PUBLICVPNLIST_ONLY_VERIFIED_MATCHES",
-            "1" if PUBLICVPNLIST_ONLY_VERIFIED_MATCHES else "0",
-        ).strip().lower()
-        in {"1", "true", "yes"}
-    )
-    timeout_sec = max(5.0, float(os.environ.get("PUBLICVPNLIST_TIMEOUT_SECONDS", str(PUBLICVPNLIST_TIMEOUT_SECONDS))))
+    timeout_sec = max(5.0, float(os.environ.get("AUTOOVPN_TIMEOUT_SECONDS", str(AUTOOVPN_TIMEOUT_SECONDS))))
 
     try:
-        auth_headers = {
-            **HEADERS,
-            "Authorization": f"Bearer {api_key}",
-            "Accept": "application/json",
-        }
-        all_records = []
-        used_export = False
+        zip_urls = _resolve_github_zip_urls(owner, repo, timeout_sec)
+        zip_bytes = None
+        for zip_url in zip_urls:
+            status, payload = _download_bytes_bounded(
+                zip_url,
+                dict(HEADERS),
+                timeout_sec,
+                max_archive_bytes,
+                f"AutoOVPN archive {owner}/{repo}",
+            )
+            if status == 404:
+                continue
+            if status == 200 and payload:
+                zip_bytes = payload
+                break
+            break
 
-        # 1. Prefer the single-request official snapshot export (complete dataset + source_url, no pagination)
-        if export_url:
-            try:
-                _validate_leap_https_url(export_url, "PublicVPNList export URL")
-                exp_resp = requests.get(
-                    export_url,
-                    headers=auth_headers,
-                    timeout=(8, timeout_sec),
-                    verify=True,
-                )
-                if exp_resp.status_code == 429:
-                    wait_sec = _parse_retry_after_seconds(exp_resp)
-                    print(f"PublicVPNList: export rate limited; waiting {wait_sec:.1f}s before retry.")
-                    time.sleep(wait_sec)
-                    exp_resp = requests.get(
-                        export_url,
-                        headers=auth_headers,
-                        timeout=(8, timeout_sec),
-                        verify=True,
-                    )
-                if exp_resp.status_code in (401, 403):
-                    err_code = ""
-                    err_msg = ""
-                    try:
-                        err_obj = exp_resp.json().get("error") or {}
-                        err_code = str(err_obj.get("code") or "")
-                        err_msg = str(err_obj.get("message") or "")
-                    except Exception:
-                        pass
-                    print(
-                        f"PublicVPNList: authentication rejected (HTTP {exp_resp.status_code}"
-                        f"{f', code={err_code}' if err_code else ''}{f': {err_msg}' if err_msg else ''})."
-                    )
-                    return candidates
-                if exp_resp.status_code == 200:
-                    _assert_safe_leap_response(exp_resp, "PublicVPNList export URL")
-                    payload = exp_resp.json()
-                    raw_rows = (
-                        (payload.get("records") if "records" in payload else payload.get("data"))
-                        if isinstance(payload, dict)
-                        else None
-                    )
-                    if isinstance(raw_rows, list):
-                        all_records = [item for item in raw_rows if isinstance(item, dict)]
-                        used_export = True
-            except Exception as exp_exc:
-                print(f"PublicVPNList: export snapshot unavailable ({exp_exc}); falling back to /servers API.")
-
-        # 2. Fallback to paginated /api/v1/servers if export was unavailable
-        if not used_export:
-            _validate_leap_https_url(api_base, "PublicVPNList API base")
-            for page in range(1, max_pages + 1):
-                url = f"{api_base}/servers"
-                params = {
-                    "protocol": "openvpn",
-                    "status": "online",
-                    "sort": "speed",
-                    "order": "desc",
-                    "per_page": 200,
-                    "page": page,
-                }
-                resp = requests.get(
-                    url,
-                    params=params,
-                    headers=auth_headers,
-                    timeout=(8, timeout_sec),
-                    verify=True,
-                )
-                if resp.status_code == 429:
-                    wait_sec = _parse_retry_after_seconds(resp)
-                    print(f"PublicVPNList: rate limited on page {page}; waiting {wait_sec:.1f}s before retry.")
-                    time.sleep(wait_sec)
-                    resp = requests.get(
-                        url,
-                        params=params,
-                        headers=auth_headers,
-                        timeout=(8, timeout_sec),
-                        verify=True,
-                    )
-                if resp.status_code in (401, 403):
-                    err_code = ""
-                    err_msg = ""
-                    try:
-                        err_obj = resp.json().get("error") or {}
-                        err_code = str(err_obj.get("code") or "")
-                        err_msg = str(err_obj.get("message") or "")
-                    except Exception:
-                        pass
-                    print(
-                        f"PublicVPNList: authentication rejected (HTTP {resp.status_code}"
-                        f"{f', code={err_code}' if err_code else ''}{f': {err_msg}' if err_msg else ''})."
-                    )
-                    return candidates
-                if resp.status_code == 429:
-                    print(f"PublicVPNList: still rate limited on page {page}; stopping pagination.")
-                    break
-                resp.raise_for_status()
-                _assert_safe_leap_response(resp, "PublicVPNList /servers")
-                payload = resp.json()
-                page_records = payload.get("data") if isinstance(payload, dict) else None
-                if not isinstance(page_records, list) or not page_records:
-                    break
-                all_records.extend(item for item in page_records if isinstance(item, dict))
-                links = payload.get("links") if isinstance(payload, dict) else None
-                if not isinstance(links, dict) or not links.get("next"):
-                    break
-
-        if not all_records:
-            print("PublicVPNList: snapshot returned 0 online OpenVPN records.")
+        if not zip_bytes:
+            print(f"AutoOVPN: could not download archive from {owner}/{repo}.")
             return candidates
 
-        # 3. Index verified PublicVPNList rows by (ip/hostname, port, proto) and config_sha256
-        by_endpoint: dict[tuple[str, int, str], dict] = {}
-        by_sha256: dict[str, dict] = {}
-        direct_downloads: list[tuple[dict, str]] = []
-        seen_direct_eps: set[tuple[str, int, str]] = set()
-        github_repos: set[tuple[str, str]] = set()
-        source_breakdown = Counter()
-
-        for rec in all_records:
-            src_label = str(rec.get("source_name") or "unknown").strip() or "unknown"
-            source_breakdown[src_label] += 1
-
-            raw_proto = str(rec.get("transport") or "udp").strip().lower()
-            proto = "tcp" if raw_proto.startswith("tcp") else "udp"
-            try:
-                port = int(rec.get("port") or 0)
-            except (TypeError, ValueError):
-                port = 0
-
-            if 1 <= port <= 65535:
-                for host_field in ("ip", "hostname"):
-                    h_val = str(rec.get(host_field) or "").strip().lower()
-                    if h_val:
-                        by_endpoint.setdefault((h_val, port, proto), rec)
-
-            sha_val = str(rec.get("config_sha256") or "").strip().lower()
-            if len(sha_val) == 64:
-                by_sha256.setdefault(sha_val, rec)
-
-            dl_url = str(rec.get("config_download_url") or "").strip()
-            if dl_url:
-                ep_key = (
-                    str(rec.get("ip") or rec.get("hostname") or dl_url).strip().lower(),
-                    port,
-                    proto,
-                )
-                if ep_key not in seen_direct_eps:
-                    seen_direct_eps.add(ep_key)
-                    direct_downloads.append((rec, dl_url))
-
-            if resolve_github:
-                gh_pair = _extract_github_owner_repo(rec.get("source_url"))
-                if gh_pair is not None:
-                    github_repos.add(gh_pair)
-                else:
-                    known_pair = KNOWN_PUBLICVPNLIST_GITHUB_SOURCES.get(src_label.lower())
-                    if known_pair is not None:
-                        github_repos.add(known_pair)
-
-        print(
-            f"PublicVPNList: fetched {len(all_records)} online OpenVPN records via "
-            f"{'export snapshot' if used_export else 'API v1'} "
-            f"({len(direct_downloads)} direct URLs, {len(github_repos)} GitHub upstream repo(s), "
-            f"sources={dict(source_breakdown.most_common(5))})"
-        )
-
-        staged_by_ep: dict[tuple[str, int, str], tuple[tuple, dict]] = {}
-        verified_match_count = 0
-
-        def _stage_profile(ovpn_text: str, raw_bytes: bytes, member_name: str, explicit_row: dict | None = None) -> None:
-            nonlocal verified_match_count
+        entries = _extract_ovpn_entries_from_bytes(zip_bytes, f"{repo}.zip")
+        seen_endpoints = set()
+        for member_name, _, ovpn_text in entries:
             host, port, proto = _parse_ovpn_raw_endpoint(ovpn_text)
             if not host or not port:
-                return
+                continue
+            ep_key = (host, port, proto)
+            if ep_key in seen_endpoints:
+                continue
+            seen_endpoints.add(ep_key)
 
-            matched_row = explicit_row
-            if matched_row is None:
-                raw_sha = hashlib.sha256(raw_bytes).hexdigest()
-                norm_sha = hashlib.sha256(ovpn_text.strip().encode("utf-8", errors="ignore")).hexdigest()
-                matched_row = (
-                    by_sha256.get(raw_sha)
-                    or by_sha256.get(norm_sha)
-                    or by_endpoint.get((host, port, proto))
-                )
-
-            is_verified = matched_row is not None
-            if only_verified and not is_verified:
-                return
-
-            raw_speed = None
-            raw_latency = None
-            upstream_name = ""
-            cc = "XX"
-            country = "Unknown"
-            if matched_row is not None:
-                raw_speed = matched_row.get("checker_measured_throughput_mbps")
-                if raw_speed is None:
-                    raw_speed = matched_row.get("speed_mbps")
-                raw_latency = matched_row.get("checker_measured_tunnel_rtt_ms")
-                if raw_latency is None:
-                    raw_latency = matched_row.get("latency_ms")
-                upstream_name = str(matched_row.get("source_name") or "")
-                cc = normalize_country_code(matched_row.get("country_code"))
-                country = _clean_country_name(matched_row.get("country_name") or matched_row.get("country"))
-
-            if cc == "XX":
-                cc = _infer_country_code_from_filename(member_name)
-
-            try:
-                speed_mbps = round(float(raw_speed or 0.0), 2)
-                if speed_mbps < 0:
-                    speed_mbps = 0.0
-            except (TypeError, ValueError):
-                speed_mbps = 0.0
-
-            try:
-                latency_sort = float(raw_latency) if raw_latency is not None and float(raw_latency) > 0 else 999999.0
-            except (TypeError, ValueError):
-                latency_sort = 999999.0
-
-            requires_auth, username, password = _detect_ovpn_auth(ovpn_text, upstream_name)
-            candidate = {
-                "speed_mbps": speed_mbps,
+            requires_auth, username, password = _detect_ovpn_auth(ovpn_text, "AutoOVPN")
+            candidates.append({
+                "speed_mbps": 0.0,
                 "ovpn_text": ovpn_text,
-                "country": country,
-                "country_code": cc,
-                "source": "publicvpnlist",
+                "country": "Unknown",
+                "country_code": _infer_country_code_from_filename(member_name),
+                "source": "autoovpn",
                 "username": username,
                 "password": password,
                 "requires_auth": requires_auth,
                 "publishable": True,
-            }
-            rank = (0 if is_verified else 1, -speed_mbps, latency_sort, host, port, proto)
-            ep_key = (host, port, proto)
-            prev = staged_by_ep.get(ep_key)
-            if prev is None or rank < prev[0]:
-                if is_verified and (prev is None or prev[0][0] != 0):
-                    verified_match_count += 1
-                staged_by_ep[ep_key] = (rank, candidate)
-
-        # 4. Download any direct config_download_url links returned by PublicVPNList
-        direct_failures = 0
-        for rec, download_url in direct_downloads[:max_servers]:
-            req_headers = dict(HEADERS)
-            if _is_publicvpnlist_host(download_url):
-                req_headers["Authorization"] = f"Bearer {api_key}"
-            try:
-                status, raw_blob = _download_bytes_bounded(
-                    download_url,
-                    req_headers,
-                    timeout_sec,
-                    max_archive_bytes,
-                    "PublicVPNList config_download_url",
-                )
-            except Exception:
-                direct_failures += 1
-                continue
-            if status == 429:
-                print("PublicVPNList: rate limited while downloading direct configs; stopping direct downloads.")
-                break
-            if status in (401, 403):
-                print(f"PublicVPNList: direct config download rejected (HTTP {status}); stopping direct downloads.")
-                break
-            if status != 200 or not raw_blob:
-                direct_failures += 1
-                continue
-            entries = _extract_ovpn_entries_from_bytes(
-                raw_blob,
-                os.path.basename(urlparse(download_url).path) or "publicvpnlist.ovpn",
-            )
-            if not entries:
-                direct_failures += 1
-                continue
-            for member_name, member_bytes, ovpn_text in entries:
-                _stage_profile(ovpn_text, member_bytes, member_name, explicit_row=rec if len(entries) == 1 else None)
-
-        # 5. Resolve public GitHub ZIP archives referenced by PublicVPNList & cross-match verified rows
-        archives_downloaded = 0
-        for owner, repo in sorted(github_repos):
-            zip_urls = _resolve_github_zip_urls(owner, repo, timeout_sec)
-            for zip_url in zip_urls:
-                try:
-                    status, zip_bytes = _download_bytes_bounded(
-                        zip_url,
-                        dict(HEADERS),
-                        max(timeout_sec, 30.0),
-                        max_archive_bytes,
-                        f"GitHub archive {owner}/{repo}",
-                    )
-                except Exception as zip_exc:
-                    print(f"PublicVPNList: failed downloading {owner}/{repo} archive: {zip_exc}")
-                    break
-                if status == 404:
-                    continue
-                if status != 200 or not zip_bytes:
-                    break
-                archives_downloaded += 1
-                entries = _extract_ovpn_entries_from_bytes(zip_bytes, f"{repo}.zip")
-                for member_name, member_bytes, ovpn_text in entries:
-                    _stage_profile(ovpn_text, member_bytes, member_name)
+            })
+            if len(candidates) >= max_servers:
                 break
 
-        ordered_items = sorted(staged_by_ep.values(), key=lambda pair: pair[0])
-        candidates = [cand for _, cand in ordered_items[:max_servers]]
-        print(
-            f"PublicVPNList: collected {len(candidates)} OpenVPN profiles "
-            f"(verified_matched={verified_match_count}, github_archives={archives_downloaded}, "
-            f"direct_failed={direct_failures})"
-        )
+        print(f"AutoOVPN ({owner}/{repo}): collected {len(candidates)} OpenVPN profiles")
     except Exception as exc:
-        print(f"PublicVPNList Error: {exc}")
+        print(f"AutoOVPN Error: {exc}")
     return candidates
+
 
 
