@@ -132,6 +132,8 @@ def _build_leap_ovpn_text(
     ca_pem: str,
     client_cert: str,
     client_key: str,
+    *,
+    default_udp_mssfix: int | None = None,
 ) -> str:
     lines = [
         "client", "dev tun",
@@ -140,10 +142,13 @@ def _build_leap_ovpn_text(
         "resolv-retry infinite", "nobind", "persist-key", "persist-tun",
         "remote-cert-tls server", "auth-nocache",
     ]
+    has_mssfix = False
     for option, value in openvpn_options.items():
         name = str(option).strip().lower().replace("_", "-")
         if not name or name in _LEAP_SKIPPED_OPENVPN_OPTIONS:
             continue
+        if name == "mssfix":
+            has_mssfix = True
         if isinstance(value, bool):
             if value:
                 lines.append(name)
@@ -157,6 +162,9 @@ def _build_leap_ovpn_text(
                 lines.append(f"{name} {text_val}")
             elif name == "float":
                 lines.append("float")
+
+    if proto == "udp" and not has_mssfix and default_udp_mssfix:
+        lines.append(f"mssfix {int(default_udp_mssfix)}")
 
     lines.extend([
         "<ca>", ca_pem, "</ca>",
@@ -284,6 +292,7 @@ def _fetch_leap_v5_provider(
             ca_pem=ca_pem,
             client_cert=client_cert,
             client_key=client_key,
+            default_udp_mssfix=1300,
         )
         candidates.append({
             "ovpn_text": ovpn_text,

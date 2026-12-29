@@ -129,10 +129,18 @@ class CoopVpnProviderTests(unittest.TestCase):
             self.assertIn("float", ovpn)
             self.assertIn("tls-version-min 1.2", ovpn)
             self.assertNotIn("key-direction", ovpn)
+            if proto == "udp":
+                self.assertIn("mssfix 1300", ovpn)
+            else:
+                self.assertNotIn("mssfix", ovpn)
 
             # Ensure patched config passes allowlist sanitizer cleanly
             patched = fetch_servers.patch_ovpn_config(ovpn, False)
             self.assertIn("remote 198.51.100.10 1194", patched)
+            if proto == "udp":
+                self.assertIn("mssfix 1300", patched)
+            else:
+                self.assertNotIn("mssfix", patched)
             self.assertIn("<ca>", patched)
             self.assertIn("<cert>", patched)
             self.assertIn("<key>", patched)
