@@ -192,6 +192,7 @@ class SafetyGuardAndCollectorAuditTests(unittest.TestCase):
             stdout = io.StringIO()
             with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=[]), \
                  mock.patch.object(fetch_servers, "fetch_riseup", return_value=[]), \
+                 mock.patch.object(fetch_servers, "fetch_coopvpn", return_value=[]), \
                  mock.patch.object(fetch_servers, "fetch_autoovpn", return_value=[]), \
                  mock.patch.object(fetch_servers, "OUTPUT_DIR", out_dir), \
                  mock.patch.object(fetch_servers, "MIN_SERVERS_THRESHOLD", 5), \
@@ -236,6 +237,7 @@ class SafetyGuardAndCollectorAuditTests(unittest.TestCase):
             stdout = io.StringIO()
             with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=[]), \
                  mock.patch.object(fetch_servers, "fetch_riseup", return_value=riseup_candidates), \
+                 mock.patch.object(fetch_servers, "fetch_coopvpn", return_value=[]), \
                  mock.patch.object(fetch_servers, "fetch_autoovpn", return_value=[]), \
                  mock.patch.object(fetch_servers, "check_server_health", return_value=(True, 35)), \
                  mock.patch.object(fetch_servers, "OUTPUT_DIR", out_dir), \
@@ -622,6 +624,7 @@ class PipelineOrderAuditFixTests(unittest.TestCase):
 
             with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=candidates), \
                  mock.patch.object(fetch_servers, "fetch_riseup", return_value=[]), \
+                 mock.patch.object(fetch_servers, "fetch_coopvpn", return_value=[]), \
                  mock.patch.object(fetch_servers, "fetch_autoovpn", return_value=[]), \
                  mock.patch.object(fetch_servers, "check_server_health", side_effect=fake_health), \
                  mock.patch.object(fetch_servers, "run_end_to_end_checks", side_effect=fake_run_e2e), \

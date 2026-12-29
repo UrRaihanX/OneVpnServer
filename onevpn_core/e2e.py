@@ -746,7 +746,7 @@ def run_end_to_end_checks(
                 f"attempted candidate(s) failed. Reason: {'; '.join(stats['reasons'][:4]) or 'no candidates'}"
             )
 
-    expected = {"vpngate": "VPNGate", "riseup": "RiseupVPN", "autoovpn": "AutoOVPN"}
+    expected = {"vpngate": "VPNGate", "riseup": "RiseupVPN", "coopvpn": "CoopVPN", "autoovpn": "AutoOVPN"}
     for source, label in expected.items():
         for proto in ("tcp", "udp"):
             if (source, proto) not in grouped:

@@ -1,4 +1,4 @@
-"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, and AutoOVPN 9xN/auto-ovpn)."""
+"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, CoopVPN LEAP v5, and AutoOVPN 9xN/auto-ovpn)."""
 
 import base64
 import csv
@@ -88,8 +88,227 @@ def _assert_safe_leap_response(resp, label: str) -> None:
         _validate_leap_https_url(final_url, f"{label} redirect target")
 
 
+_LEAP_SKIPPED_OPENVPN_OPTIONS = frozenset({
+    "client", "dev", "proto", "remote", "auth-user-pass",
+    "script-security", "up", "down", "ca", "cert", "key",
+    "resolv-retry", "nobind", "persist-key", "persist-tun",
+    "remote-cert-tls", "auth-nocache", "key-direction",
+})
+
+_PEM_CERT_BLOCK_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+    re.S,
+)
+_PEM_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----.*?"
+    r"-----END (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----",
+    re.S,
+)
+
+
+def _extract_tagged_pem(
+    bundle_text: str,
+    tag: str,
+    pattern: re.Pattern,
+    *,
+    require_tag: bool = False,
+) -> str | None:
+    tagged = re.search(rf"<{tag}>(.*?)</{tag}>", bundle_text, re.IGNORECASE | re.S)
+    if tagged:
+        search_space = tagged.group(1)
+    elif require_tag:
+        return None
+    else:
+        search_space = bundle_text
+    match = pattern.search(search_space)
+    return match.group(0).strip() if match else None
+
+
+def _build_leap_ovpn_text(
+    host: str,
+    port: int,
+    proto: str,
+    openvpn_options: dict,
+    ca_pem: str,
+    client_cert: str,
+    client_key: str,
+    *,
+    default_udp_mssfix: int | None = None,
+) -> str:
+    lines = [
+        "client", "dev tun",
+        f"proto {proto}-client" if proto == "tcp" else "proto udp",
+        f"remote {host} {port}",
+        "resolv-retry infinite", "nobind", "persist-key", "persist-tun",
+        "remote-cert-tls server", "auth-nocache",
+    ]
+    has_mssfix = False
+    for option, value in openvpn_options.items():
+        name = str(option).strip().lower().replace("_", "-")
+        if not name or name in _LEAP_SKIPPED_OPENVPN_OPTIONS:
+            continue
+        if name == "mssfix":
+            has_mssfix = True
+        if isinstance(value, bool):
+            if value:
+                lines.append(name)
+        elif isinstance(value, (list, tuple)):
+            for option_value in value:
+                if option_value is not None and str(option_value).strip():
+                    lines.append(f"{name} {option_value}")
+        elif value is not None:
+            text_val = str(value).strip()
+            if text_val:
+                lines.append(f"{name} {text_val}")
+            elif name == "float":
+                lines.append("float")
+
+    if proto == "udp" and not has_mssfix and default_udp_mssfix:
+        lines.append(f"mssfix {int(default_udp_mssfix)}")
+
+    lines.extend([
+        "<ca>", ca_pem, "</ca>",
+        "<cert>", client_cert, "</cert>",
+        "<key>", client_key, "</key>",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _leap_v5_port_sort_key(port: int) -> tuple[int, int]:
+    if port == 1194:
+        return (0, port)
+    if port == 443:
+        return (1, port)
+    return (2, port)
+
+
+def _fetch_leap_v5_provider(
+    provider_name: str,
+    api_uri: str,
+    api_version: str,
+    ca_cert_uri: str,
+    source_slug: str,
+) -> list[dict]:
+    """Fetch OpenVPN profiles from a LEAP v5 (Menshen) provider."""
+    api_base = api_uri if api_uri.endswith("/api") else f"{api_uri}/api"
+    api_root = f"{api_base}/{api_version}"
+    _validate_leap_https_url(api_root, f"{provider_name} api_root")
+
+    service_response = requests.get(
+        f"{api_root}/service", headers=HEADERS, timeout=(8, 30), verify=True,
+    )
+    service_response.raise_for_status()
+    _assert_safe_leap_response(service_response, f"{provider_name} /service")
+    service = service_response.json()
+    if not isinstance(service, dict):
+        raise ValueError(f"{provider_name} /service response is not an object")
+
+    locations = service.get("locations", {}) or {}
+    if not isinstance(locations, dict):
+        locations = {}
+    locations_lower = {str(k).strip().lower(): v for k, v in locations.items() if isinstance(v, dict)}
+    openvpn_options = service.get("openvpn_configuration", {}) or {}
+    if not isinstance(openvpn_options, dict):
+        raise ValueError(f"{provider_name} openvpn_configuration is not an object")
+
+    gateways_response = requests.get(
+        f"{api_root}/gateways", headers=HEADERS, timeout=(8, 30), verify=True,
+    )
+    gateways_response.raise_for_status()
+    _assert_safe_leap_response(gateways_response, f"{provider_name} /gateways")
+    gateways = gateways_response.json()
+    if not isinstance(gateways, list) or not gateways:
+        raise ValueError(f"{provider_name} API returned no gateways")
+
+    cert_response = requests.get(
+        f"{api_root}/openvpn/cert", headers=HEADERS, timeout=(8, 30), verify=True,
+    )
+    cert_response.raise_for_status()
+    _assert_safe_leap_response(cert_response, f"{provider_name} /openvpn/cert")
+    cert_bundle = cert_response.text
+
+    ca_pem = _extract_tagged_pem(cert_bundle, "ca", _PEM_CERT_BLOCK_RE, require_tag=True)
+    has_inline_ca_tag = ca_pem is not None
+    if not ca_pem and ca_cert_uri:
+        _validate_leap_https_url(ca_cert_uri, f"{provider_name} ca_cert_uri")
+        ca_response = requests.get(ca_cert_uri, headers=HEADERS, timeout=(8, 25), verify=True)
+        ca_response.raise_for_status()
+        _assert_safe_leap_response(ca_response, f"{provider_name} ca_cert_uri")
+        ca_text = ca_response.text.strip()
+        if "-----BEGIN CERTIFICATE-----" in ca_text:
+            ca_pem = ca_text
+    if not ca_pem:
+        raise ValueError(f"{provider_name} did not return a CA PEM certificate")
+
+    client_cert = _extract_tagged_pem(
+        cert_bundle, "cert", _PEM_CERT_BLOCK_RE, require_tag=has_inline_ca_tag
+    )
+    client_key = _extract_tagged_pem(cert_bundle, "key", _PEM_KEY_BLOCK_RE)
+    if not client_cert or not client_key:
+        raise ValueError(
+            f"{provider_name} /openvpn/cert response lacks a PEM certificate or supported private key"
+        )
+
+    # Group flat Menshen gateway records by (host, transport) and pick one preferred port per protocol.
+    grouped: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for gateway in gateways:
+        if not isinstance(gateway, dict):
+            continue
+        if str(gateway.get("type", "")).strip().lower() != "openvpn":
+            continue
+        if gateway.get("healthy") is False or gateway.get("overloaded") is True:
+            continue
+        proto = str(gateway.get("transport", "")).strip().lower()
+        if proto not in {"udp", "tcp"}:
+            continue
+        host = str(gateway.get("ip_addr") or gateway.get("ip_address") or gateway.get("host") or "").strip()
+        if not host:
+            continue
+        try:
+            port = int(gateway.get("port"))
+            if not (1 <= port <= 65535):
+                continue
+        except (TypeError, ValueError):
+            continue
+        location = str(gateway.get("location") or "Unknown").strip() or "Unknown"
+        grouped.setdefault((host, proto), []).append((port, location))
+
+    candidates = []
+    for (host, proto), entries in sorted(grouped.items()):
+        entries.sort(key=lambda item: _leap_v5_port_sort_key(item[0]))
+        port, location = entries[0]
+        location_info = locations.get(location) or locations_lower.get(location.lower()) or {}
+        if not isinstance(location_info, dict):
+            location_info = {}
+        country = str(
+            location_info.get("display_name") or location_info.get("name") or location or "Unknown"
+        ).strip() or "Unknown"
+        country_code = normalize_country_code(location_info.get("country_code"))
+        ovpn_text = _build_leap_ovpn_text(
+            host=host,
+            port=port,
+            proto=proto,
+            openvpn_options=openvpn_options,
+            ca_pem=ca_pem,
+            client_cert=client_cert,
+            client_key=client_key,
+            default_udp_mssfix=1300,
+        )
+        candidates.append({
+            "ovpn_text": ovpn_text,
+            "country": country,
+            "country_code": country_code,
+            "source": source_slug,
+            "username": "",
+            "password": "",
+            "requires_auth": False,
+            "publishable": True,
+        })
+    return candidates
+
+
 def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str):
-    """Discover a LEAP provider dynamically and build Android-compatible OpenVPN profiles."""
+    """Discover a LEAP provider (v3 or v5 Menshen) dynamically and build Android-compatible OpenVPN profiles."""
     candidates = []
     try:
         _validate_leap_https_url(provider_url, f"{provider_name} provider_url")
@@ -100,8 +319,20 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
 
         api_uri = str(provider["api_uri"]).rstrip("/")
         api_version = str(provider.get("api_version", "3") or "3").strip("/")
-        ca_cert_uri = str(provider["ca_cert_uri"])
+        ca_cert_uri = str(provider.get("ca_cert_uri") or "").strip()
         _validate_leap_https_url(api_uri, f"{provider_name} api_uri")
+
+        if api_version == "5":
+            candidates = _fetch_leap_v5_provider(
+                provider_name=provider_name,
+                api_uri=api_uri,
+                api_version=api_version,
+                ca_cert_uri=ca_cert_uri,
+                source_slug=source_slug,
+            )
+            print(f"{provider_name}: collected {len(candidates)} OpenVPN gateway profiles")
+            return candidates
+
         _validate_leap_https_url(ca_cert_uri, f"{provider_name} ca_cert_uri")
 
         ca_response = requests.get(ca_cert_uri, headers=HEADERS, timeout=(8, 25), verify=True)
@@ -129,21 +360,12 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
         cert_response.raise_for_status()
         _assert_safe_leap_response(cert_response, f"{provider_name} /cert")
         cert_bundle = cert_response.text
-        cert_match = re.search(
-            r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
-            cert_bundle, re.S,
-        )
-        key_match = re.search(
-            r"-----BEGIN (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----.*?"
-            r"-----END (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----",
-            cert_bundle, re.S,
-        )
-        if not cert_match or not key_match:
+        client_cert = _extract_tagged_pem(cert_bundle, "cert", _PEM_CERT_BLOCK_RE)
+        client_key = _extract_tagged_pem(cert_bundle, "key", _PEM_KEY_BLOCK_RE)
+        if not client_cert or not client_key:
             raise ValueError(
                 f"{provider_name} /cert response lacks a PEM certificate or supported private key"
             )
-        client_cert = cert_match.group(0).strip()
-        client_key = key_match.group(0).strip()
 
         locations = service.get("locations", {}) or {}
         openvpn_options = service.get("openvpn_configuration", {}) or {}
@@ -218,39 +440,17 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
                 country = str(location_info.get("name") or location or "Unknown").strip() or "Unknown"
                 country_code = normalize_country_code(location_info.get("country_code"))
 
-                lines = [
-                    "client", "dev tun",
-                    f"proto {proto}-client" if proto == "tcp" else "proto udp",
-                    f"remote {host} {valid_ports[0]}",
-                    "resolv-retry infinite", "nobind", "persist-key", "persist-tun",
-                    "remote-cert-tls server", "auth-nocache",
-                ]
-                for option, value in openvpn_options.items():
-                    name = str(option).strip().lower().replace("_", "-")
-                    if not name or name in {
-                        "client", "dev", "proto", "remote", "auth-user-pass",
-                        "script-security", "up", "down", "ca", "cert", "key",
-                        "resolv-retry", "nobind", "persist-key", "persist-tun",
-                        "remote-cert-tls", "auth-nocache",
-                    }:
-                        continue
-                    if isinstance(value, bool):
-                        if value:
-                            lines.append(name)
-                    elif isinstance(value, (list, tuple)):
-                        for option_value in value:
-                            if option_value is not None and str(option_value).strip():
-                                lines.append(f"{name} {option_value}")
-                    elif value is not None and str(value).strip():
-                        lines.append(f"{name} {value}")
-
-                lines.extend([
-                    "<ca>", ca_pem, "</ca>",
-                    "<cert>", client_cert, "</cert>",
-                    "<key>", client_key, "</key>",
-                ])
+                ovpn_text = _build_leap_ovpn_text(
+                    host=host,
+                    port=valid_ports[0],
+                    proto=proto,
+                    openvpn_options=openvpn_options,
+                    ca_pem=ca_pem,
+                    client_cert=client_cert,
+                    client_key=client_key,
+                )
                 candidates.append({
-                    "ovpn_text": "\n".join(lines) + "\n",
+                    "ovpn_text": ovpn_text,
                     "country": country,
                     "country_code": country_code,
                     "source": source_slug,
@@ -269,6 +469,12 @@ def fetch_leap_provider(provider_name: str, provider_url: str, source_slug: str)
 def fetch_riseup():
     return fetch_leap_provider(
         "RiseupVPN", "https://riseup.net/provider.json", "riseup"
+    )
+
+
+def fetch_coopvpn():
+    return fetch_leap_provider(
+        "CoopVPN", "https://beta.coopvpn.net/provider.json", "coopvpn"
     )
 
 
