@@ -72,6 +72,8 @@ def _infer_source_from_id(server_id: str) -> str:
     sid = str(server_id or "").strip().lower()
     if sid.startswith("riseup_"):
         return "riseup"
+    if sid.startswith("coopvpn_"):
+        return "coopvpn"
     if sid.startswith("autoovpn_"):
         return "autoovpn"
     return "vpngate"
