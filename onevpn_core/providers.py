@@ -106,9 +106,20 @@ _PEM_KEY_BLOCK_RE = re.compile(
 )
 
 
-def _extract_tagged_pem(bundle_text: str, tag: str, pattern: re.Pattern) -> str | None:
+def _extract_tagged_pem(
+    bundle_text: str,
+    tag: str,
+    pattern: re.Pattern,
+    *,
+    require_tag: bool = False,
+) -> str | None:
     tagged = re.search(rf"<{tag}>(.*?)</{tag}>", bundle_text, re.IGNORECASE | re.S)
-    search_space = tagged.group(1) if tagged else bundle_text
+    if tagged:
+        search_space = tagged.group(1)
+    elif require_tag:
+        return None
+    else:
+        search_space = bundle_text
     match = pattern.search(search_space)
     return match.group(0).strip() if match else None
 
@@ -208,7 +219,8 @@ def _fetch_leap_v5_provider(
     _assert_safe_leap_response(cert_response, f"{provider_name} /openvpn/cert")
     cert_bundle = cert_response.text
 
-    ca_pem = _extract_tagged_pem(cert_bundle, "ca", _PEM_CERT_BLOCK_RE)
+    ca_pem = _extract_tagged_pem(cert_bundle, "ca", _PEM_CERT_BLOCK_RE, require_tag=True)
+    has_inline_ca_tag = ca_pem is not None
     if not ca_pem and ca_cert_uri:
         _validate_leap_https_url(ca_cert_uri, f"{provider_name} ca_cert_uri")
         ca_response = requests.get(ca_cert_uri, headers=HEADERS, timeout=(8, 25), verify=True)
@@ -220,7 +232,9 @@ def _fetch_leap_v5_provider(
     if not ca_pem:
         raise ValueError(f"{provider_name} did not return a CA PEM certificate")
 
-    client_cert = _extract_tagged_pem(cert_bundle, "cert", _PEM_CERT_BLOCK_RE)
+    client_cert = _extract_tagged_pem(
+        cert_bundle, "cert", _PEM_CERT_BLOCK_RE, require_tag=has_inline_ca_tag
+    )
     client_key = _extract_tagged_pem(cert_bundle, "key", _PEM_KEY_BLOCK_RE)
     if not client_cert or not client_key:
         raise ValueError(

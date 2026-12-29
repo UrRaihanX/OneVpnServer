@@ -165,6 +165,53 @@ class CoopVpnProviderTests(unittest.TestCase):
             "coopvpn",
         )
 
+    def test_fetch_leap_v5_missing_inline_ca_falls_back_to_ca_cert_uri(self):
+        provider_resp = _mock_json_response(
+            "https://beta.coopvpn.net/provider.json",
+            {
+                "api_uri": "https://beta.coopvpn.net",
+                "api_version": "5",
+                "ca_cert_uri": "https://beta.coopvpn.net/ca.crt",
+            },
+        )
+        service_resp = _mock_json_response(
+            "https://beta.coopvpn.net/api/5/service",
+            {"locations": {"paris": {"country_code": "FR", "display_name": "Paris"}}, "openvpn_configuration": {}},
+        )
+        gateways_resp = _mock_json_response(
+            "https://beta.coopvpn.net/api/5/gateways",
+            [{"healthy": True, "overloaded": False, "ip_addr": "198.51.100.20", "location": "paris", "port": 1194, "transport": "tcp", "type": "openvpn"}],
+        )
+        cert_without_ca = """<key>
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIKFakeKeyBytesForUnitTestOnly0000000000000000
+-----END PRIVATE KEY-----
+</key>
+<cert>
+-----BEGIN CERTIFICATE-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAClientOnlyCertData==
+-----END CERTIFICATE-----
+</cert>
+"""
+        cert_resp = _mock_text_response("https://beta.coopvpn.net/api/5/openvpn/cert", cert_without_ca)
+        ca_resp = _mock_text_response(
+            "https://beta.coopvpn.net/ca.crt",
+            "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAFallbackCaCertData==\n-----END CERTIFICATE-----\n",
+        )
+
+        with mock.patch.object(
+            fetch_servers.requests,
+            "get",
+            side_effect=[provider_resp, service_resp, gateways_resp, cert_resp, ca_resp],
+        ) as get_mock:
+            candidates = fetch_servers.fetch_coopvpn()
+
+        self.assertEqual(get_mock.call_count, 5)
+        self.assertEqual(len(candidates), 1)
+        ovpn = candidates[0]["ovpn_text"]
+        self.assertIn("<ca>\n-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAFallbackCaCertData==", ovpn)
+        self.assertIn("<cert>\n-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAClientOnlyCertData==", ovpn)
+
 
 if __name__ == "__main__":
     unittest.main()
