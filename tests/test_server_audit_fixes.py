@@ -717,6 +717,72 @@ class PipelineOrderAuditFixTests(unittest.TestCase):
             fetch_servers.compute_server_score(us_flapping_slow),
         )
 
+    def test_sanitize_ovpn_allowlist_fallback_remote_preserves_proto_and_flag(self):
+        cleaned, reason = fetch_servers._sanitize_ovpn_allowlist(
+            "client\ndev tun\n",
+            allow_auth_user_pass=False,
+            allow_redirect_gateway=False,
+            allow_pull_filter=False,
+            pinned_ip="198.51.100.10",
+            pinned_port=443,
+            pinned_proto="tcp",
+            reject_non_public_ip=False,
+        )
+        self.assertIsNone(reason)
+        self.assertIn("remote 198.51.100.10 443 tcp", cleaned)
+
+    def test_resolve_github_zip_urls_rejects_branch_traversal(self):
+        class FakeResp:
+            status_code = 200
+            url = "https://api.github.com/repos/9xN/auto-ovpn"
+
+            def json(self):
+                return {"default_branch": "main/../../evil"}
+
+        with mock.patch.object(fetch_servers.requests, "get", return_value=FakeResp()):
+            urls = fetch_servers._resolve_github_zip_urls("9xN", "auto-ovpn", 10.0)
+        self.assertEqual(
+            urls,
+            [
+                "https://codeload.github.com/9xN/auto-ovpn/zip/refs/heads/main",
+                "https://codeload.github.com/9xN/auto-ovpn/zip/refs/heads/master",
+            ],
+        )
+
+    def test_validate_output_bundle_rejects_duplicate_ids_and_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = os.path.join(tmp, "configs")
+            os.makedirs(cfg_dir, exist_ok=True)
+            cfg_body = b"client\ndev tun\nremote 1.2.3.4 443 tcp\n"
+            cfg_sha = fetch_servers.hashlib.sha256(cfg_body).hexdigest()
+            with open(os.path.join(cfg_dir, "dup.ovpn"), "wb") as f:
+                f.write(cfg_body)
+
+            srv = {
+                "id": "dup_1",
+                "source": "vpngate",
+                "config_path": "configs/dup.ovpn",
+                "config_sha256": cfg_sha,
+                "e2e_verified": True,
+            }
+            payload = {"total_servers": 2, "servers": [srv, dict(srv)]}
+            for fname in ("servers_meta.json", "servers.json"):
+                with open(os.path.join(tmp, fname), "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+
+            with self.assertRaisesRegex(ValueError, "Duplicate server IDs"):
+                fetch_servers.validate_output_bundle(tmp, min_servers=1, require_sha256=True)
+
+            # Distinct IDs but duplicate config_path must also fail
+            srv2 = dict(srv, id="dup_2")
+            payload2 = {"total_servers": 2, "servers": [srv, srv2]}
+            for fname in ("servers_meta.json", "servers.json"):
+                with open(os.path.join(tmp, fname), "w", encoding="utf-8") as f:
+                    json.dump(payload2, f)
+
+            with self.assertRaisesRegex(ValueError, "Duplicate config_path"):
+                fetch_servers.validate_output_bundle(tmp, min_servers=1, require_sha256=True)
+
 
 if __name__ == "__main__":
     unittest.main()

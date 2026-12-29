@@ -176,6 +176,7 @@ def prune_snapshot(input_dir: str, output_dir: str, now_unix: int | None = None)
             "total_before": len(meta_servers),
             "removed_count": len(removed_ids),
             "remaining_count": len(kept_meta),
+            "min_required": min_prune_required,
             "needs_publish": False,
             "needs_full_refresh": True,
             "removed_ids": removed_ids,
@@ -298,9 +299,10 @@ def main(argv: list[str] | None = None) -> int:
     })
 
     if summary["needs_full_refresh"]:
+        min_req = summary.get("min_required", MIN_SERVERS_THRESHOLD)
         msg = (
             f"Prune safety guard: {summary['removed_count']}/{summary['total_before']} servers down; "
-            f"only {summary['remaining_count']} left (min {MIN_SERVERS_THRESHOLD}). "
+            f"only {summary['remaining_count']} left (min {min_req}). "
             "Keeping existing data and requesting full refresh."
         )
         print(msg)

@@ -216,7 +216,7 @@ def fetch_https_geo_single(ip: str, state: dict | None = None) -> dict | None:
     primary_url = GEO_HTTPS_PRIMARY_URL.format(ip=quote(ip, safe=""))
     if not skip_primary and primary_url.startswith("https://"):
         try:
-            res = requests.get(primary_url, headers=HEADERS, timeout=10)
+            res = requests.get(primary_url, headers=HEADERS, timeout=(5, 10))
             if res.status_code == 429:
                 _mark_primary_exhausted()
             elif res.status_code == 200:
@@ -237,7 +237,7 @@ def fetch_https_geo_single(ip: str, state: dict | None = None) -> dict | None:
     if fallback_url.startswith("https://"):
         for attempt in range(2):
             try:
-                res = requests.get(fallback_url, headers=HEADERS, timeout=10)
+                res = requests.get(fallback_url, headers=HEADERS, timeout=(5, 10))
                 if res.status_code == 429 and attempt == 0:
                     time.sleep(2)
                     continue

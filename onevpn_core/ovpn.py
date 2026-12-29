@@ -276,9 +276,12 @@ def _sanitize_ovpn_allowlist(
             continue
 
     if pinned_ip and pinned_port and not remote_emitted:
-        if not is_public_ipv4(pinned_ip):
+        if not is_routable_ipv4(pinned_ip) or (reject_non_public_ip and not is_public_ipv4(pinned_ip)):
             return None, "remote endpoint is not a public IPv4 address"
-        output.append(f"remote {pinned_ip} {pinned_port}")
+        if pinned_proto in {"tcp", "udp"}:
+            output.append(f"remote {pinned_ip} {pinned_port} {pinned_proto}")
+        else:
+            output.append(f"remote {pinned_ip} {pinned_port}")
 
     return "\n".join(output) + "\n", None
 

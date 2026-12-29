@@ -57,6 +57,8 @@ def validate_output_bundle(
     full_ids = [s.get("id") for s in full_servers if isinstance(s, dict)]
     if len(meta_ids) != len(meta_servers) or meta_ids != full_ids:
         raise ValueError("Manifest server ID list mismatch between servers_meta.json and servers.json")
+    if len(set(meta_ids)) != len(meta_ids):
+        raise ValueError("Duplicate server IDs found in manifest")
 
     configs_root = os.path.join(root, "configs")
     seen_paths = set()
@@ -69,6 +71,8 @@ def validate_output_bundle(
         cp = str(srv.get("config_path") or "")
         if not CONFIG_PATH_RE.match(cp):
             raise ValueError(f"Invalid config_path: {cp!r}")
+        if cp in seen_paths:
+            raise ValueError(f"Duplicate config_path in manifest: {cp!r}")
         target = os.path.abspath(os.path.join(root, cp))
         if not target.startswith(configs_root + os.sep) or not os.path.isfile(target) or os.path.islink(target):
             raise ValueError(f"Missing or invalid config file: {cp!r}")

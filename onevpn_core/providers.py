@@ -382,7 +382,13 @@ def _resolve_github_zip_urls(owner: str, repo: str, timeout_sec: float) -> list[
             _assert_safe_leap_response(resp, f"GitHub repo {owner}/{repo}")
             info = resp.json()
             branch = str((info or {}).get("default_branch") or "").strip()
-            if branch and re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", branch):
+            if (
+                branch
+                and re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", branch)
+                and ".." not in branch
+                and not branch.startswith("/")
+                and not branch.endswith("/")
+            ):
                 return [f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{branch}"]
         elif resp.status_code == 404:
             return []
