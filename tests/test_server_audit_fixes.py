@@ -55,6 +55,29 @@ class SignManifestFailClosedTests(unittest.TestCase):
                 rc = sign_manifest.main([tmp])
             self.assertEqual(rc, 1)
             self.assertIn("servers.json", err.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(tmp, "servers_meta.json.sig")))
+
+    def test_sign_bundle_rejects_corrupt_json_manifest(self):
+        key = Ed25519PrivateKey.generate()
+        seed_b64 = base64.b64encode(
+            key.private_bytes(
+                serialization.Encoding.Raw,
+                serialization.PrivateFormat.Raw,
+                serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "servers_meta.json"), "w", encoding="utf-8") as f:
+                f.write("{corrupt-json")
+            with open(os.path.join(tmp, "servers.json"), "w", encoding="utf-8") as f:
+                json.dump({"servers": []}, f)
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"MANIFEST_SIGNING_PRIVATE_KEY": seed_b64}, clear=False), \
+                 redirect_stderr(err):
+                rc = sign_manifest.main([tmp])
+            self.assertEqual(rc, 1)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "servers_meta.json.sig")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "servers.json.sig")))
 
     def test_pem_ed25519_key_signs_and_verifies(self):
         key = Ed25519PrivateKey.generate()
@@ -169,6 +192,7 @@ class SafetyGuardAndCollectorAuditTests(unittest.TestCase):
             stdout = io.StringIO()
             with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=[]), \
                  mock.patch.object(fetch_servers, "fetch_riseup", return_value=[]), \
+                 mock.patch.object(fetch_servers, "fetch_autoovpn", return_value=[]), \
                  mock.patch.object(fetch_servers, "OUTPUT_DIR", out_dir), \
                  mock.patch.object(fetch_servers, "MIN_SERVERS_THRESHOLD", 5), \
                  mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False), \
@@ -179,6 +203,55 @@ class SafetyGuardAndCollectorAuditTests(unittest.TestCase):
             self.assertIn("::error::Safety guard triggered", stdout.getvalue())
             with open(sentinel, encoding="utf-8") as f:
                 self.assertEqual(f.read(), '{"preserved":true}')
+
+    def test_safety_guard_blocks_large_fleet_drop_and_provider_wipeout(self):
+        import time as _time
+        now_unix = int(_time.time())
+        # Simulate the real 86 -> 30 incident: previous snapshot had 56 VPNGate + 30 Riseup (86 total),
+        # and current run has 0 VPNGate + 30 Riseup (30 >= MIN_SERVERS_THRESHOLD=5, but 65% drop & VPNGate wiped).
+        prev_servers = (
+            [{"id": f"198_51_100_{i}_1194_tcp", "source": "VPNGate"} for i in range(56)]
+            + [{"id": f"riseup_198_51_101_{i}_1194_udp", "source": "riseup"} for i in range(30)]
+        )
+        riseup_candidates = [
+            {
+                "ovpn_text": f"client\ndev tun\nproto udp\nremote 198.51.101.{i + 1} 1194\n",
+                "country": "France",
+                "country_code": "FR",
+                "source": "riseup",
+                "requires_auth": False,
+            }
+            for i in range(30)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "dist")
+            os.makedirs(out_dir)
+            sentinel = os.path.join(out_dir, "servers_meta.json")
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write('{"preserved":true}')
+            prev_meta_path = os.path.join(tmp, "prev_meta.json")
+            with open(prev_meta_path, "w", encoding="utf-8") as f:
+                json.dump({"last_updated_unix": now_unix - 1800, "total_servers": 86, "servers": prev_servers}, f)
+
+            stdout = io.StringIO()
+            with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=[]), \
+                 mock.patch.object(fetch_servers, "fetch_riseup", return_value=riseup_candidates), \
+                 mock.patch.object(fetch_servers, "fetch_autoovpn", return_value=[]), \
+                 mock.patch.object(fetch_servers, "check_server_health", return_value=(True, 35)), \
+                 mock.patch.object(fetch_servers, "OUTPUT_DIR", out_dir), \
+                 mock.patch.dict(
+                     os.environ,
+                     {"RUN_E2E_TESTS": "0", "PREV_META_PATH": prev_meta_path, "GITHUB_ACTIONS": "true"},
+                     clear=False,
+                 ), \
+                 redirect_stdout(stdout):
+                rc = fetch_servers.main()
+
+            self.assertEqual(rc, 2)
+            self.assertIn("Safety guard triggered", stdout.getvalue())
+            with open(sentinel, encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"preserved":true}')
+
 
     def test_riseup_gateway_has_non_empty_country_fallback(self):
         provider_resp = mock.Mock()
@@ -299,6 +372,94 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertNotIn("git show origin/data:", content)
         self.assertIn("notify_telegram.py check-stale", content)
 
+    def test_workflows_guard_main_branch_save_rollback_and_purge_removed_configs(self):
+        with open(os.path.join(REPO_ROOT, ".github/workflows/update.yml"), encoding="utf-8") as f:
+            update_wf = f.read()
+        with open(os.path.join(REPO_ROOT, ".github/workflows/prune-dead-servers.yml"), encoding="utf-8") as f:
+            prune_wf = f.read()
+        with open(os.path.join(REPO_ROOT, ".github/workflows/update-readme-dashboard.yml"), encoding="utf-8") as f:
+            readme_wf = f.read()
+
+        # Publish and prune jobs must refuse to force-push production data from non-main branches
+        self.assertIn("needs.collect.outputs.has_bundle == 'true' && github.ref == 'refs/heads/main'", update_wf)
+        self.assertIn("if: github.ref == 'refs/heads/main'", prune_wf)
+
+        # Both publish paths must save previous data snapshot to refs/heads/data-prev before force-pushing data
+        self.assertIn("refs/heads/data-prev", update_wf)
+        self.assertIn("refs/heads/data-prev", prune_wf)
+
+        # Prune workflow must purge removed .ovpn config paths on jsDelivr, not just the 4 manifest files
+        self.assertIn("current_data/servers_meta.json", prune_wf)
+        self.assertIn("purge.jsdelivr.net", prune_wf)
+
+        # README dashboard sync workflow must retry push races, and post-publish README sync must not fail data publish
+        self.assertIn("for attempt in 1 2 3", readme_wf)
+        self.assertNotIn("sleep 2\n          done\n          exit 1", update_wf)
+        self.assertNotIn("sleep 2\n          done\n          exit 1", prune_wf)
+
+
+class RollbackDataTests(unittest.TestCase):
+    def test_verify_rollback_snapshot_validates_signatures_and_builds_purge_urls(self):
+        import rollback_data
+        key = Ed25519PrivateKey.generate()
+        seed_b64 = base64.b64encode(
+            key.private_bytes(
+                serialization.Encoding.Raw,
+                serialization.PrivateFormat.Raw,
+                serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        pub_pem = key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+
+        sid = "198_51_100_10_1194_udp"
+        rec = {
+            "id": sid,
+            "ip": "198.51.100.10",
+            "port": 1194,
+            "protocol": "udp",
+            "country": "Japan",
+            "country_code": "JP",
+            "flag_emoji": "🇯🇵",
+            "flag_url": "",
+            "isp": "Test",
+            "ping_ms": 25,
+            "speed_mbps": 10.0,
+            "source": "VPNGate",
+            "_publishable": True,
+            "username": "vpn",
+            "password": "vpn",
+            "config_path": f"configs/{sid}.ovpn",
+            "config_url": f"{fetch_servers.CDN_BASE_URL}/configs/{sid}.ovpn",
+            "e2e_verified": True,
+            "_ovpn_text": "client\ndev tun\nproto udp\nremote 198.51.100.10 1194\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_dir = os.path.join(tmp, "snap")
+            fetch_servers.write_output_bundle([rec], snap_dir)
+
+            # Unsigned snapshot must be rejected by rollback verifier
+            with self.assertRaises(FileNotFoundError):
+                rollback_data.verify_rollback_snapshot(snap_dir, min_servers=1)
+
+            sign_manifest.sign_bundle(snap_dir, seed_b64)
+            info = rollback_data.verify_rollback_snapshot(snap_dir, min_servers=1, public_key_raw=pub_pem)
+            self.assertEqual(info["total_servers"], 1)
+            self.assertTrue(info["signature_cryptographically_verified"])
+
+            urls = rollback_data.build_purge_urls(snap_dir, repo="UrRaihanX/OneVpnServer", branch="data")
+            self.assertIn("https://purge.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/servers_meta.json", urls)
+            self.assertIn("https://purge.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/servers_meta.json.sig", urls)
+            self.assertIn(f"https://purge.jsdelivr.net/gh/UrRaihanX/OneVpnServer@data/configs/{sid}.ovpn", urls)
+
+            # Tampering with servers_meta.json after signing must fail cryptographic verification
+            with open(os.path.join(snap_dir, "servers_meta.json"), "ab") as f:
+                f.write(b" ")
+            with self.assertRaises(ValueError):
+                rollback_data.verify_rollback_snapshot(snap_dir, min_servers=1, public_key_raw=pub_pem)
+
 
 class TimeBoundedE2ETests(unittest.TestCase):
     def _server(self, source: str, proto: str, idx: int):
@@ -407,6 +568,158 @@ class TimeBoundedE2ETests(unittest.TestCase):
         self.assertTrue(seen_slots.issubset({0, 1, 2, 3}))
         self.assertNotIn(None, seen_slots)
 
+    def test_e2e_fails_closed_when_openvpn_install_fails(self):
+        servers = [self._server("VPNGate", "tcp", i) for i in range(6)]
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1", "GITHUB_ACTIONS": "true"}, clear=False), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=False), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
+             redirect_stdout(stdout):
+            result = fetch_servers.run_end_to_end_checks(servers)
+        self.assertEqual(result, [])
+        self.assertIn("::error::", stdout.getvalue())
+
+
+class PipelineOrderAuditFixTests(unittest.TestCase):
+    def test_main_filters_max_ping_and_loads_history_before_e2e(self):
+        candidates = [
+            {
+                "ovpn_text": f"client\ndev tun\nproto tcp\nremote 198.51.100.{10 + i} 1194\n",
+                "country": "Japan",
+                "country_code": "JP",
+                "source": "VPNGate",
+                "requires_auth": False,
+            }
+            for i in range(7)
+        ]
+        # Last 2 servers have RTT 950ms (> MAX_PING_MS=800) and must NEVER reach run_end_to_end_checks
+        high_ping_ips = {"198.51.100.15", "198.51.100.16"}
+        e2e_seen_ips = []
+        e2e_seen_history = []
+
+        def fake_health(ip, port, proto, has_tls_key=False):
+            return (True, 950) if ip in high_ping_ips else (True, 45)
+
+        def fake_run_e2e(servers, prev_history=None, untested_ids_out=None):
+            e2e_seen_ips.extend(s["ip"] for s in servers)
+            e2e_seen_history.append(prev_history)
+            for s in servers:
+                s["e2e_verified"] = True
+            return servers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "dist")
+            hist_path = os.path.join(tmp, "prev_history.json")
+            with open(hist_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "max_window": 48,
+                        "last_updated_unix": 1000,
+                        "servers": {"198_51_100_10_1194_tcp": {"h": "11111", "last_seen_unix": 1000}},
+                    },
+                    f,
+                )
+
+            with mock.patch.object(fetch_servers, "fetch_vpngate", return_value=candidates), \
+                 mock.patch.object(fetch_servers, "fetch_riseup", return_value=[]), \
+                 mock.patch.object(fetch_servers, "fetch_autoovpn", return_value=[]), \
+                 mock.patch.object(fetch_servers, "check_server_health", side_effect=fake_health), \
+                 mock.patch.object(fetch_servers, "run_end_to_end_checks", side_effect=fake_run_e2e), \
+                 mock.patch.object(fetch_servers, "enrich_with_geoip", return_value={}), \
+                 mock.patch.object(fetch_servers, "OUTPUT_DIR", out_dir), \
+                 mock.patch.object(fetch_servers, "MAX_PING_MS", 800), \
+                 mock.patch.dict(os.environ, {"HISTORY_INPUT_PATH": hist_path}, clear=False):
+                rc = fetch_servers.main()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(e2e_seen_ips), 5)
+            self.assertTrue(high_ping_ips.isdisjoint(e2e_seen_ips))
+            self.assertIsInstance(e2e_seen_history[0], dict)
+            self.assertIn("198_51_100_10_1194_tcp", e2e_seen_history[0].get("servers", {}))
+
+    def test_e2e_prioritizes_proven_high_uptime_servers_and_preserves_untested_history(self):
+        flapping = {
+            "id": "198_51_100_10_1194_tcp",
+            "ip": "198.51.100.10",
+            "port": 1194,
+            "protocol": "tcp",
+            "source": "VPNGate",
+            "ping_ms": 80,
+            "_publishable": True,
+            "_has_tls_key": False,
+            "_ovpn_text": "client\ndev tun\nproto tcp\nremote 198.51.100.10 1194\n",
+        }
+        proven_stable = {
+            **flapping,
+            "id": "198_51_100_11_1194_tcp",
+            "ip": "198.51.100.11",
+            "ping_ms": 140,
+        }
+        budget_skipped = {
+            **flapping,
+            "id": "198_51_100_12_1194_tcp",
+            "ip": "198.51.100.12",
+            "ping_ms": 160,
+        }
+        prev_history = {
+            "max_window": 48,
+            "last_updated_unix": 1000,
+            "servers": {
+                flapping["id"]: {"h": "1000", "last_seen_unix": 400, "last_down_unix": 1000},
+                proven_stable["id"]: {"h": "1" * 20, "last_seen_unix": 1000},
+                budget_skipped["id"]: {"h": "11111", "last_seen_unix": 1000},
+            },
+        }
+        untested = set()
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_WORKERS", 1), \
+             mock.patch.object(fetch_servers, "E2E_MAX_TESTS_PER_GROUP", 1), \
+             mock.patch.object(fetch_servers, "E2E_REQUIRE_VERIFIED", True), \
+             mock.patch.object(fetch_servers, "run_openvpn_end_to_end", return_value=(True, "verified")):
+            verified = fetch_servers.run_end_to_end_checks(
+                [flapping, proven_stable, budget_skipped],
+                prev_history=prev_history,
+                untested_ids_out=untested,
+            )
+
+        self.assertEqual([s["id"] for s in verified], [proven_stable["id"]])
+        self.assertIn(budget_skipped["id"], untested)
+
+        next_hist = fetch_servers.apply_history_and_scores(
+            verified,
+            prev_history,
+            now_unix=2800,
+            untested_ids=untested,
+        )
+        # Budget-skipped healthy server must keep "11111" without a fake "0" downtime bit
+        self.assertEqual(next_hist["servers"][budget_skipped["id"]]["h"], "11111")
+
+    def test_score_rebalance_prevents_us_runner_ping_from_beating_stable_fast_asian_server(self):
+        us_flapping_slow = {
+            "ping_ms": 45,
+            "uptime_percent": 40.0,
+            "uptime_checks": 20,
+            "download_mbps": 5.0,
+            "e2e_verified": True,
+            "e2e_handshake_ms": 2000,
+        }
+        asia_stable_fast = {
+            "ping_ms": 580,
+            "uptime_percent": 100.0,
+            "uptime_checks": 48,
+            "download_mbps": 50.0,
+            "e2e_verified": True,
+            "e2e_handshake_ms": 2000,
+        }
+        self.assertGreater(
+            fetch_servers.compute_server_score(asia_stable_fast),
+            fetch_servers.compute_server_score(us_flapping_slow),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+

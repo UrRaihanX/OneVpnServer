@@ -63,7 +63,7 @@ jobs:
 
       - name: Validate Python syntax
         if: steps.schedule_guard.outputs.should_run == 'true'
-        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py prune_dead_servers.py
+        run: python -m py_compile fetch_servers.py sign_manifest.py update_readme_dashboard.py notify_telegram.py prune_dead_servers.py rollback_data.py onevpn_core/*.py
 
       - name: Run unit tests
         if: steps.schedule_guard.outputs.should_run == 'true'
@@ -72,20 +72,33 @@ jobs:
       - name: Load previous uptime history
         if: steps.schedule_guard.outputs.should_run == 'true'
         run: |
-          if git fetch origin data --depth=1 2>/dev/null && git show FETCH_HEAD:history.json > prev_history.json 2>/dev/null; then
-            echo "Loaded previous history.json from data branch."
+          if git fetch origin data --depth=1 2>/dev/null; then
+            if git show FETCH_HEAD:history.json > prev_history.json 2>/dev/null; then
+              echo "Loaded previous history.json from data branch."
+            else
+              echo "No previous history.json found; starting fresh uptime window."
+              rm -f prev_history.json
+            fi
+            if git show FETCH_HEAD:servers_meta.json > prev_meta.json 2>/dev/null; then
+              echo "Loaded previous servers_meta.json from data branch."
+            else
+              rm -f prev_meta.json
+            fi
           else
-            echo "No previous history.json found; starting fresh uptime window."
-            rm -f prev_history.json
+            echo "No previous data branch found; starting fresh."
+            rm -f prev_history.json prev_meta.json
           fi
 
       - name: Fetch and Check VPN Servers
         if: steps.schedule_guard.outputs.should_run == 'true'
         env:
+          PYTHONUNBUFFERED: "1"
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OUTPUT_DIR: dist
           DATA_BRANCH: data
           HISTORY_INPUT_PATH: prev_history.json
+          PREV_META_PATH: prev_meta.json
         run: python fetch_servers.py
 
       - name: Check generated bundle
@@ -111,7 +124,7 @@ jobs:
 
   publish:
     needs: collect
-    if: needs.collect.outputs.has_bundle == 'true'
+    if: needs.collect.outputs.has_bundle == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -140,32 +153,20 @@ jobs:
       - name: Validate bundle integrity before publish
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, re, sys
-          root = os.path.abspath("dist")
-          if any(os.path.islink(os.path.join(dp, f)) for dp, dn, fn in os.walk(root) for f in fn + dn):
-              sys.exit("Refusing to publish bundle containing symlinks.")
-          with open(os.path.join(root, "servers_meta.json"), encoding="utf-8") as f:
-              meta = json.load(f)
-          with open(os.path.join(root, "servers.json"), encoding="utf-8") as f:
-              full = json.load(f)
-          servers = meta.get("servers", [])
-          min_servers = int(os.environ.get("MIN_SERVERS_THRESHOLD", "5"))
-          if len(servers) < min_servers or len(servers) != len(full.get("servers", [])):
-              sys.exit(f"Invalid server bundle count: meta={len(servers)}")
-          path_re = re.compile(r"^configs/[A-Za-z0-9._-]+\.ovpn$")
-          for s in servers:
-              cp = s.get("config_path", "")
-              if not path_re.match(cp):
-                  sys.exit(f"Invalid config_path: {cp!r}")
-              target = os.path.abspath(os.path.join(root, cp))
-              if not target.startswith(os.path.join(root, "configs") + os.sep) or not os.path.isfile(target):
-                  sys.exit(f"Missing or invalid config file: {cp}")
-              expected = (s.get("config_sha256") or "").lower()
-              with open(target, "rb") as cf:
-                  actual = hashlib.sha256(cf.read()).hexdigest()
-              if expected != actual:
-                  sys.exit(f"SHA-256 mismatch for {cp}: expected {expected!r}, got {actual!r}")
-          print(f"Validated bundle with {len(servers)} servers.")
+          import os
+          import fetch_servers
+          min_servers = int(os.environ.get("MIN_SERVERS_THRESHOLD", str(fetch_servers.MIN_SERVERS_THRESHOLD)))
+          require_e2e = (
+              os.environ.get("RUN_E2E_TESTS", "1").strip().lower() not in {"0", "false", "no"}
+              and fetch_servers.E2E_REQUIRE_VERIFIED
+          )
+          summary = fetch_servers.validate_output_bundle(
+              "dist",
+              min_servers=min_servers,
+              require_sha256=True,
+              require_e2e_verified=require_e2e,
+          )
+          print(f"Validated bundle with {summary['total_servers']} servers.")
           PY
 
       - name: Sign server manifests (Ed25519)
@@ -173,7 +174,7 @@ jobs:
           MANIFEST_SIGNING_PRIVATE_KEY: ${{ secrets.MANIFEST_SIGNING_PRIVATE_KEY }}
         run: python3 sign_manifest.py dist
 
-      - name: Publish single-commit data branch
+      - name: Save data-prev rollback ref and publish single-commit data branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -187,6 +188,17 @@ jobs:
           git commit -m "Auto-update OneVPN servers"
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           AUTH_HEADER=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
+          if GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            git fetch origin data --depth=1 2>/dev/null; then
+            if git cat-file -e FETCH_HEAD:servers_meta.json 2>/dev/null && git cat-file -e FETCH_HEAD:servers_meta.json.sig 2>/dev/null; then
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+                git push --force origin FETCH_HEAD:refs/heads/data-prev
+            fi
+          fi
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
@@ -196,11 +208,10 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json" || true
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json" || true
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers_meta.json.sig" || true
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/servers.json.sig" || true
-          jq -r '.servers[].config_path' dist/servers_meta.json | grep -E '^configs/[A-Za-z0-9._-]+\.ovpn$' | xargs -r -P 8 -I {} curl -fsSL --max-time 10 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/{}" -o /dev/null || true
+          for target in servers_meta.json.sig servers.json.sig servers_meta.json servers.json; do
+            curl -fsSL --retry 2 --retry-delay 2 --max-time 10 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/${target}" || echo "::warning::jsDelivr purge failed for ${target}"
+          done
+          jq -r '.servers[].config_path' dist/servers_meta.json | grep -E '^configs/[A-Za-z0-9._-]+\.ovpn$' | xargs -r -P 8 -I {} curl -fsSL --retry 2 --retry-delay 1 --max-time 10 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/{}" -o /dev/null || true
 
       - name: Update README dashboard on main
         if: github.ref == 'refs/heads/main'
@@ -232,7 +243,8 @@ jobs:
             echo "README push race on attempt ${attempt}; retrying..."
             sleep 2
           done
-          exit 1
+          echo "::warning::README dashboard sync lost push race after 3 attempts; published data branch remains live."
+          exit 0
 
   notify-failure:
     needs: [collect, publish]

@@ -14,17 +14,21 @@ class ProviderPublishingTests(unittest.TestCase):
     def test_provider_ids_do_not_collide(self):
         endpoint=("198.51.100.10",1194,"udp")
         ids={fetch_servers.make_server_id(*endpoint,source=x) for x in
-             ("vpngate","riseup")}
-        self.assertEqual(len(ids),2)
+             ("vpngate","riseup","autoovpn")}
+        self.assertEqual(len(ids),3)
 
     def test_publish_approved_sources(self):
-        records=[self.record("vpngate"),self.record("riseup",ip="198.51.100.11")]
+        records=[
+            self.record("vpngate"),
+            self.record("riseup",ip="198.51.100.11"),
+            self.record("autoovpn",ip="198.51.100.12"),
+        ]
         with tempfile.TemporaryDirectory() as temp:
             out=os.path.join(temp,"dist"); fetch_servers.write_output_bundle(records,out)
             with open(os.path.join(out,"servers_meta.json"),encoding="utf-8") as f: payload=json.load(f)
             self.assertEqual({x["source"].lower() for x in payload["servers"]},
-              {"vpngate","riseup"})
-            self.assertEqual(payload["total_servers"],2)
+              {"vpngate","riseup","autoovpn"})
+            self.assertEqual(payload["total_servers"],3)
 
     def test_calyx_and_scraped_sources_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -84,6 +88,29 @@ class ProviderPublishingTests(unittest.TestCase):
           {"ovpn_text":profile,"source":"riseup"},
           {"ovpn_text":profile,"source":"VPNGate"}])
         self.assertEqual(next(iter(unique.values()))["source"],"VPNGate")
+
+    def test_dedup_prefers_non_expired_cert_and_higher_speed(self):
+        from tests.test_phase2_features import _make_self_signed_cert_pem
+        expired_pem = _make_self_signed_cert_pem(-3)
+        valid_pem = _make_self_signed_cert_pem(90)
+        expired_vpngate = {
+            "ovpn_text": f"client\ndev tun\nremote 198.51.100.1 1194 udp\n<cert>\n{expired_pem}</cert>\n",
+            "source": "VPNGate",
+            "speed_mbps": 100.0,
+        }
+        valid_vpngate_slow = {
+            "ovpn_text": f"client\ndev tun\nremote 198.51.100.1 1194 udp\n<cert>\n{valid_pem}</cert>\n",
+            "source": "VPNGate",
+            "speed_mbps": 5.0,
+        }
+        valid_vpngate_fast = {
+            "ovpn_text": f"client\ndev tun\nremote 198.51.100.1 1194 udp\n<cert>\n{valid_pem}</cert>\n",
+            "source": "VPNGate",
+            "speed_mbps": 45.0,
+        }
+        unique = fetch_servers.deduplicate_candidates([expired_vpngate, valid_vpngate_slow, valid_vpngate_fast])
+        chosen = next(iter(unique.values()))
+        self.assertEqual(chosen["speed_mbps"], 45.0)
 
     def test_profile_patch_preserves_inline_keys(self):
         profile="client\ndev tun\n<ca>\nCA\n</ca>\n<cert>\nCERT\n</cert>\n<key>\nKEY\n</key>\n"
@@ -239,6 +266,37 @@ class GeoEnrichmentTests(unittest.TestCase):
             (s_fb["proxy"], s_fb["hosting"], s_fb["mobile"], s_fb["geo_source"]),
             (True, True, False, "ip-api.com"),
         )
+
+        # If both ip-api batch AND ip-api single fail (e.g. ip-api.com down/blocked), default mode cascades to HTTPS.
+        s_https_cascade = self.server("93.184.216.34")
+        ipapi_down = mock.Mock(status_code=503, headers={})
+        ipwho_cascade = mock.Mock(status_code=200)
+        ipwho_cascade.json.return_value = {
+            "ip": "93.184.216.34",
+            "success": True,
+            "continent": "North America",
+            "continent_code": "NA",
+            "country": "Canada",
+            "country_code": "CA",
+            "region": "Quebec",
+            "region_code": "QC",
+            "city": "Montreal",
+            "latitude": 45.5,
+            "longitude": -73.58,
+            "connection": {"asn": 7765, "org": "Koumbit", "isp": "Koumbit", "type": "hosting"},
+            "timezone": {"id": "America/Toronto", "offset": -18000},
+        }
+        with mock.patch.object(fetch_servers, "post_geo_batch", return_value=(None, {})), \
+             mock.patch.object(
+                 fetch_servers.requests,
+                 "get",
+                 side_effect=lambda url, **kw: ipwho_cascade if url.startswith("https://") else ipapi_down,
+             ), \
+             mock.patch.object(fetch_servers.time, "sleep"):
+            fetch_servers.enrich_with_geoip([s_https_cascade], now_unix=950, provider="ip-api")
+        self.assertTrue(s_https_cascade["geo_ok"])
+        self.assertEqual(s_https_cascade["geo_source"], "ipwho.is")
+        self.assertEqual(s_https_cascade["city"], "Montreal")
 
         # fetch_ipapi_single retries once on HTTP 429 using X-Ttl + 1 seconds.
         single_429 = mock.Mock(status_code=429, headers={"X-Ttl": "2"})
@@ -521,6 +579,63 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertNotIn(bad, patched)
         self.assertIn("remote 93.184.216.34 443", patched)
         self.assertIn("<ca>", patched)
+
+    def test_patch_ovpn_rejects_private_ip_strips_extra_remotes_and_guards_leap_redirects_and_single_worker_slot(self):
+        # 1. patch_ovpn_config must reject private/loopback/metadata IPv4 literals
+        for bad_ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "192.168.1.1"):
+            with self.assertRaises(ValueError):
+                fetch_servers.patch_ovpn_config(f"client\ndev tun\nremote {bad_ip} 1194\n", False)
+
+        # 2. patch_ovpn_config must emit at most one remote directive
+        multi = fetch_servers.patch_ovpn_config(
+            "client\ndev tun\nremote 93.184.216.34 443\nremote 93.184.216.35 1194\n",
+            False,
+        )
+        remote_lines = [line for line in multi.splitlines() if line.strip().startswith("remote ")]
+        self.assertEqual(remote_lines, ["remote 93.184.216.34 443"])
+
+        # 3. fetch_leap_provider must reject redirects to HTTP or private/metadata hosts
+        provider_resp = mock.Mock(url="https://riseup.net/provider.json")
+        provider_resp.raise_for_status.return_value = None
+        provider_resp.json.return_value = {
+            "api_uri": "https://api.black.riseup.net",
+            "api_version": "3",
+            "ca_cert_uri": "https://black.riseup.net/ca.crt",
+        }
+        redirected_ca = mock.Mock(
+            url="http://169.254.169.254/latest/meta-data/",
+            text="-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        redirected_ca.raise_for_status.return_value = None
+        with mock.patch.object(fetch_servers.requests, "get", side_effect=[provider_resp, redirected_ca]):
+            self.assertEqual(
+                fetch_servers.fetch_leap_provider("RiseupVPN", "https://riseup.net/provider.json", "riseup"),
+                [],
+            )
+
+        # 4. E2E_MAX_WORKERS=1 must still assign an isolated slot_id (0 -> tunovpn0, table 120) instead of None
+        observed_slots = []
+        srv = {
+            "id": "198_51_100_10_1194_tcp",
+            "ip": "198.51.100.10",
+            "port": 1194,
+            "protocol": "tcp",
+            "source": "VPNGate",
+            "ping_ms": 20,
+            "_publishable": True,
+            "_has_tls_key": False,
+            "_ovpn_text": "client\ndev tun\nproto tcp\nremote 198.51.100.10 1194\n",
+        }
+        with mock.patch.dict(os.environ, {"RUN_E2E_TESTS": "1"}), \
+             mock.patch.object(fetch_servers, "install_openvpn_client", return_value=True), \
+             mock.patch.object(fetch_servers, "E2E_MAX_WORKERS", 1), \
+             mock.patch.object(
+                 fetch_servers,
+                 "run_openvpn_end_to_end",
+                 side_effect=lambda item: (observed_slots.append(getattr(fetch_servers._E2E_THREAD_LOCAL, "slot_id", None)) or True, "ok"),
+             ):
+            fetch_servers.run_end_to_end_checks([srv])
+        self.assertEqual(observed_slots, [0])
 
     def test_private_and_reserved_ips_rejected_and_hostname_pinned(self):
         for bad_ip in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1"):
