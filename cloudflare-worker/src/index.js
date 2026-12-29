@@ -97,9 +97,10 @@ export async function dispatchWorkflow(env, workflowFile, fetchImpl = fetch) {
 
 export async function fetchLatestRuns(env, workflowFile, perPage = 3, fetchImpl = fetch) {
   const repo = env.GITHUB_REPOSITORY || "UrRaihanX/OneVpnServer";
+  const branch = (env.GITHUB_REF || "main").trim() || "main";
   const token = (env.GITHUB_PAT || "").trim();
   const headers = token ? githubHeaders(token) : { Accept: "application/vnd.github+json", "User-Agent": "onevpn-ops-worker/1.0" };
-  const url = `${GITHUB_API}/repos/${repo}/actions/workflows/${workflowFile}/runs?per_page=${perPage}`;
+  const url = `${GITHUB_API}/repos/${repo}/actions/workflows/${workflowFile}/runs?branch=${encodeURIComponent(branch)}&per_page=${perPage}`;
   try {
     const res = await fetchImpl(url, { headers });
     if (!res.ok) {

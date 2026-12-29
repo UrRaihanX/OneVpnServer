@@ -109,6 +109,42 @@ class AutoOVPNProviderTests(unittest.TestCase):
             "autoovpn",
         )
 
+    def test_natural_sort_preserves_top_scored_order_and_cert_only_auth_is_false(self):
+        gh_meta_resp = mock.Mock(
+            status_code=200,
+            url="https://api.github.com/repos/9xN/auto-ovpn",
+        )
+        gh_meta_resp.json.return_value = {"default_branch": "main"}
+
+        ovpn_10 = SAMPLE_SOFTETHER_OVPN.replace("198.51.100.88 443", "198.51.100.10 443")
+        ovpn_2 = SAMPLE_CERT_OVPN.replace("198.51.100.77 1194", "198.51.100.2 1194")
+        zip_bytes = _build_zip_bytes({
+            "auto-ovpn-main/configs/server_10_KR.ovpn": ovpn_10,
+            "auto-ovpn-main/configs/server_2_JP.ovpn": ovpn_2,
+        })
+        zip_resp = mock.Mock(
+            status_code=200,
+            url="https://codeload.github.com/9xN/auto-ovpn/zip/refs/heads/main",
+            content=zip_bytes,
+        )
+        zip_resp.iter_content.return_value = [zip_bytes]
+
+        def fake_get(url, **kwargs):
+            return gh_meta_resp if "api.github.com" in url else zip_resp
+
+        with mock.patch.dict(os.environ, {"AUTOOVPN_REPO": "9xN/auto-ovpn", "GITHUB_TOKEN": ""}, clear=False), \
+             mock.patch.object(fetch_servers.requests, "get", side_effect=fake_get):
+            result = fetch_servers.fetch_autoovpn()
+
+        self.assertEqual([r["country_code"] for r in result], ["JP", "KR"])
+        self.assertFalse(result[0]["requires_auth"])
+        self.assertTrue(result[1]["requires_auth"])
+
+    def test_apply_geo_preserves_valid_country_code_when_geoip_code_missing(self):
+        srv = {"country": "Japan", "country_code": "JP", "continent": "Asia", "continent_code": "AS"}
+        fetch_servers.apply_geo(srv, {"country": "Japan", "countryCode": ""})
+        self.assertEqual(srv["country_code"], "JP")
+
 
 if __name__ == "__main__":
     unittest.main()

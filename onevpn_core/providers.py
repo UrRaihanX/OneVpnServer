@@ -335,7 +335,6 @@ def _detect_ovpn_auth(ovpn_text: str, upstream_name: str = "") -> tuple[bool, st
         or "vpngateclientcert" in lower_text
         or bool(re.search(r"(?im)^\s*[#;]\s*auth-user-pass(?:\s|$)", ovpn_text))
         or "vpngate" in lower_upstream
-        or "autoovpn" in lower_upstream
     )
     if is_softether_vpngate or has_active_auth:
         return True, "vpn", "vpn"
@@ -380,6 +379,7 @@ def _resolve_github_zip_urls(owner: str, repo: str, timeout_sec: float) -> list[
     try:
         resp = requests.get(api_url, headers=req_headers, timeout=(8, min(15.0, timeout_sec)), verify=True)
         if resp.status_code == 200:
+            _assert_safe_leap_response(resp, f"GitHub repo {owner}/{repo}")
             info = resp.json()
             branch = str((info or {}).get("default_branch") or "").strip()
             if branch and re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", branch):
@@ -534,6 +534,11 @@ def _extract_ovpn_entries_from_bytes(
     return extracted
 
 
+def _natural_filename_sort_key(filename: str) -> list:
+    parts = re.split(r"(\d+)", str(filename or "").lower())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts]
+
+
 def _infer_country_code_from_filename(filename: str) -> str:
     base = os.path.basename(str(filename or ""))
     stem = re.sub(r"\.(?:ovpn|conf)$", "", base, flags=re.IGNORECASE)
@@ -582,7 +587,10 @@ def fetch_autoovpn():
             print(f"AutoOVPN: could not download archive from {owner}/{repo}.")
             return candidates
 
-        entries = _extract_ovpn_entries_from_bytes(zip_bytes, f"{repo}.zip")
+        entries = sorted(
+            _extract_ovpn_entries_from_bytes(zip_bytes, f"{repo}.zip"),
+            key=lambda item: _natural_filename_sort_key(item[0]),
+        )
         seen_endpoints = set()
         for member_name, _, ovpn_text in entries:
             host, port, proto = _parse_ovpn_raw_endpoint(ovpn_text)
@@ -593,7 +601,7 @@ def fetch_autoovpn():
                 continue
             seen_endpoints.add(ep_key)
 
-            requires_auth, username, password = _detect_ovpn_auth(ovpn_text, "AutoOVPN")
+            requires_auth, username, password = _detect_ovpn_auth(ovpn_text)
             candidates.append({
                 "speed_mbps": 0.0,
                 "ovpn_text": ovpn_text,

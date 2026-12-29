@@ -255,6 +255,8 @@ def fetch_https_geo_single(ip: str, state: dict | None = None) -> dict | None:
 def apply_geo(server: dict, geo: dict) -> None:
     """Copy a validated GeoIP row onto a server record. Missing/invalid values stay None."""
     cc = normalize_country_code(geo.get("countryCode", ""))
+    if cc == "XX":
+        cc = normalize_country_code(server.get("country_code", ""))
     continent_code = _clean_geo_str(geo.get("continentCode"), 4)
     if not continent_code or len(continent_code) != 2 or not continent_code.isalpha():
         continent_code = server.get("continent_code", "XX")
