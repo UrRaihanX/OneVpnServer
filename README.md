@@ -30,22 +30,22 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>109</h1>
+      <h1>105</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TOTAL COUNTRIES</b></sub><br/>
-      <h1>12</h1>
+      <h1>11</h1>
       <sub>Server locations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>28</h1>
+      <h1>27</h1>
       <sub>25.7% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>81</h1>
+      <h1>78</h1>
       <sub>74.3% of total</sub>
     </td>
   </tr>
@@ -59,26 +59,25 @@ The table below shows how the current server collection is distributed across co
 
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
-| 1 | 🇯🇵 Japan | **39** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇰🇷 South Korea | **23** | `▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱` |
+| 1 | 🇯🇵 Japan | **38** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
+| 2 | 🇰🇷 South Korea | **21** | `▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱` |
 | 3 | 🇫🇷 France | **20** | `▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱` |
 | 4 | 🇺🇸 United States | **8** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 5 | 🇳🇱 The Netherlands | **6** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 5 | 🇳🇱 The Netherlands | **6** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 6 | 🇨🇦 Canada | **4** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 7 | 🇩🇪 Germany | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 8 | 🇹🇭 Thailand | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 9 | 🇻🇳 Vietnam | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 10 | 🇦🇺 Australia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 11 | 🇮🇩 Indonesia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 12 | 🇹🇼 Taiwan | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 81 | 74.3% |
-| 🔵 **UDP** | 28 | 25.7% |
-| **Total** | **109** | **100%** |
+| 🟣 **TCP** | 78 | 74.3% |
+| 🔵 **UDP** | 27 | 25.7% |
+| **Total** | **105** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
