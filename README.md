@@ -30,23 +30,23 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>138</h1>
+      <h1>134</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TOTAL COUNTRIES</b></sub><br/>
-      <h1>11</h1>
+      <h1>12</h1>
       <sub>Server locations</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>29</h1>
-      <sub>21.0% of total</sub>
+      <h1>32</h1>
+      <sub>23.9% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>109</h1>
-      <sub>79.0% of total</sub>
+      <h1>102</h1>
+      <sub>76.1% of total</sub>
     </td>
   </tr>
 </table>
@@ -59,25 +59,26 @@ The table below shows how the current server collection is distributed across co
 
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
-| 1 | 🇯🇵 Japan | **61** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇰🇷 South Korea | **26** | `▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱` |
-| 3 | 🇫🇷 France | **20** | `▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱` |
-| 4 | 🇺🇸 United States | **9** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 5 | 🇹🇭 Thailand | **6** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 1 | 🇯🇵 Japan | **51** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
+| 2 | 🇰🇷 South Korea | **30** | `▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱` |
+| 3 | 🇫🇷 France | **19** | `▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱` |
+| 4 | 🇺🇸 United States | **8** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 5 | 🇹🇭 Thailand | **7** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 6 | 🇳🇱 The Netherlands | **6** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 7 | 🇨🇦 Canada | **4** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 8 | 🇩🇪 Germany | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 9 | 🇻🇳 Vietnam | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 10 | 🇦🇺 Australia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 11 | 🇧🇷 Brazil | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 7 | 🇨🇦 Canada | **5** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 8 | 🇻🇳 Vietnam | **3** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 9 | 🇩🇪 Germany | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 10 | 🇧🇷 Brazil | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 11 | 🇬🇩 Grenada | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 12 | 🇮🇩 Indonesia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 109 | 79.0% |
-| 🔵 **UDP** | 29 | 21.0% |
-| **Total** | **138** | **100%** |
+| 🟣 **TCP** | 102 | 76.1% |
+| 🔵 **UDP** | 32 | 23.9% |
+| **Total** | **134** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
