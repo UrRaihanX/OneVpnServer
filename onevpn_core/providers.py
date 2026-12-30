@@ -1,14 +1,17 @@
-"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, CoopVPN LEAP v5, and AutoOVPN 9xN/auto-ovpn)."""
+"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, CoopVPN LEAP v5, AutoOVPN 9xN/auto-ovpn, and VPNBook)."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import gzip
 from io import BytesIO, StringIO
 import ipaddress
+import json
 import os
 import re
 import tarfile
-from urllib.parse import urlparse
+import time
+from urllib.parse import quote, urlparse
 import zipfile
 import requests
 
@@ -21,6 +24,12 @@ from .config import (
     MAX_OVPN_BYTES,
     PROTO_RE,
     REMOTE_RE,
+    VPNBOOK_API_URL,
+    VPNBOOK_MAX_PAGE_BYTES,
+    VPNBOOK_MAX_WORKERS,
+    VPNBOOK_PAGE_URL,
+    VPNBOOK_PROTOCOLS,
+    VPNBOOK_TIMEOUT_SECONDS,
 )
 from .net import is_routable_ipv4, normalize_country_code
 
@@ -832,6 +841,259 @@ def fetch_autoovpn():
     except Exception as exc:
         print(f"AutoOVPN Error: {exc}")
     return candidates
+
+
+_VPNBOOK_HOST_RE = re.compile(r"^[a-z0-9-]{2,63}\.vpnbook\.com$", re.IGNORECASE)
+_VPNBOOK_PROTOCOL_RE = re.compile(r"^(?:tcp|udp)\d{1,5}$", re.IGNORECASE)
+_VPNBOOK_FAQ_CRED_RE = re.compile(
+    r"Username\s*:\s*([A-Za-z0-9._-]{2,64})\s*\.\s*Password\s*:\s*([^\s<>\"'\\.,;]{2,64})",
+    re.IGNORECASE,
+)
+_VPNBOOK_RSC_USER_RE = re.compile(
+    r'\\?"children\\?"\s*:\s*\\?"Username\\?".{0,400}?\\?"code\\?".{0,250}?\\?"children\\?"\s*:\s*\\?"([^"\\]{2,64})\\?"',
+    re.IGNORECASE | re.S,
+)
+_VPNBOOK_RSC_PASS_RE = re.compile(
+    r'\\?"children\\?"\s*:\s*\\?"Password\\?".{0,400}?\\?"code\\?".{0,250}?\\?"children\\?"\s*:\s*\\?"([^"\\]{2,64})\\?"',
+    re.IGNORECASE | re.S,
+)
+_VPNBOOK_HTML_USER_RE = re.compile(
+    r">\s*Username\s*</[^>]+>.{0,400}?<code[^>]*>\s*([^<\s]{2,64})\s*</code>",
+    re.IGNORECASE | re.S,
+)
+_VPNBOOK_HTML_PASS_RE = re.compile(
+    r">\s*Password\s*</[^>]+>.{0,400}?<code[^>]*>\s*([^<\s]{2,64})\s*</code>",
+    re.IGNORECASE | re.S,
+)
+
+
+def _is_safe_vpnbook_credential(value: str) -> bool:
+    text = str(value or "").strip()
+    if not text or len(text) > 64:
+        return False
+    return all(33 <= ord(ch) <= 126 and ch not in {"'", '"', "\\"} for ch in text)
+
+
+def _normalize_vpnbook_country_code(raw_code: str) -> str:
+    code = str(raw_code or "").strip().upper()
+    if code == "UK":
+        code = "GB"
+    return normalize_country_code(code)
+
+
+def _extract_vpnbook_credentials(html: str) -> tuple[str | None, str | None]:
+    """Extract current VPNBook OpenVPN username and password from page HTML/RSC/JSON-LD."""
+    if not isinstance(html, str) or not html:
+        return None, None
+
+    faq_match = _VPNBOOK_FAQ_CRED_RE.search(html)
+    if faq_match:
+        user = faq_match.group(1).strip()
+        pwd = faq_match.group(2).strip()
+        if _is_safe_vpnbook_credential(user) and _is_safe_vpnbook_credential(pwd):
+            return user, pwd
+
+    for user_re, pass_re in (
+        (_VPNBOOK_RSC_USER_RE, _VPNBOOK_RSC_PASS_RE),
+        (_VPNBOOK_HTML_USER_RE, _VPNBOOK_HTML_PASS_RE),
+    ):
+        u_match = user_re.search(html)
+        p_match = pass_re.search(html)
+        if u_match and p_match:
+            user = u_match.group(1).strip()
+            pwd = p_match.group(1).strip()
+            if _is_safe_vpnbook_credential(user) and _is_safe_vpnbook_credential(pwd):
+                return user, pwd
+
+    return None, None
+
+
+def _extract_vpnbook_servers(html: str) -> list[dict]:
+    """Extract VPNBook OpenVPN server definitions from Next.js RSC JSON or fallback HTML hostnames."""
+    if not isinstance(html, str) or not html:
+        return []
+
+    parsed_rows = []
+    decoder = json.JSONDecoder()
+    for pattern, unescape in (
+        (r'\\"servers\\":(\[\{)', True),
+        (r'"servers"\s*:\s*(\[\{)', False),
+    ):
+        for match in re.finditer(pattern, html):
+            start_idx = match.start(1)
+            chunk = html[start_idx : start_idx + 32768]
+            if unescape:
+                chunk = chunk.replace('\\"', '"').replace("\\\\", "\\")
+            try:
+                obj, _ = decoder.raw_decode(chunk)
+            except Exception:
+                continue
+            if isinstance(obj, list) and obj and all(isinstance(item, dict) for item in obj):
+                if any("hostname" in item for item in obj):
+                    parsed_rows = obj
+                    break
+        if parsed_rows:
+            break
+
+    servers = []
+    seen_hosts = set()
+    for row in parsed_rows:
+        hostname = str(row.get("hostname") or "").strip().lower()
+        if not hostname or not _VPNBOOK_HOST_RE.fullmatch(hostname) or hostname in seen_hosts:
+            continue
+        raw_ip = str(row.get("ipAddress") or row.get("ip") or "").strip()
+        ip_addr = raw_ip if (raw_ip and is_routable_ipv4(raw_ip)) else ""
+        cc = _normalize_vpnbook_country_code(row.get("countryCode") or hostname[:2])
+        country_name = str(row.get("countryName") or row.get("country") or "Unknown").strip() or "Unknown"
+        seen_hosts.add(hostname)
+        servers.append({
+            "hostname": hostname,
+            "ip": ip_addr,
+            "country_code": cc,
+            "country": country_name,
+        })
+
+    if servers:
+        return servers
+
+    # Fallback: discover *.vpnbook.com hostnames directly from rendered HTML/table.
+    for host in re.findall(r"\b([a-z]{2}\d+\.vpnbook\.com)\b", html, flags=re.IGNORECASE):
+        hostname = host.lower()
+        if hostname in seen_hosts or not _VPNBOOK_HOST_RE.fullmatch(hostname):
+            continue
+        seen_hosts.add(hostname)
+        servers.append({
+            "hostname": hostname,
+            "ip": "",
+            "country_code": _normalize_vpnbook_country_code(hostname[:2]),
+            "country": "Unknown",
+        })
+    return servers
+
+
+def fetch_vpnbook():
+    """Fetch OpenVPN profiles and live rotating credentials from VPNBook's official OpenVPN page & API."""
+    candidates = []
+    page_url = str(os.environ.get("VPNBOOK_PAGE_URL", VPNBOOK_PAGE_URL) or "").strip()
+    api_url = str(os.environ.get("VPNBOOK_API_URL", VPNBOOK_API_URL) or "").strip()
+    raw_protocols = os.environ.get("VPNBOOK_PROTOCOLS", ",".join(VPNBOOK_PROTOCOLS))
+    protocols = [
+        p.strip().lower()
+        for p in str(raw_protocols or "").split(",")
+        if p.strip() and _VPNBOOK_PROTOCOL_RE.fullmatch(p.strip())
+    ]
+    if not protocols:
+        protocols = ["tcp443", "tcp80", "udp53", "udp25000"]
+
+    timeout_sec = max(5.0, float(os.environ.get("VPNBOOK_TIMEOUT_SECONDS", str(VPNBOOK_TIMEOUT_SECONDS))))
+    max_page_bytes = max(
+        65536,
+        int(os.environ.get("VPNBOOK_MAX_PAGE_BYTES", str(VPNBOOK_MAX_PAGE_BYTES))),
+    )
+    max_workers = max(1, min(12, int(os.environ.get("VPNBOOK_MAX_WORKERS", str(VPNBOOK_MAX_WORKERS)))))
+
+    try:
+        _validate_leap_https_url(page_url, "VPNBook page_url")
+        _validate_leap_https_url(api_url, "VPNBook api_url")
+
+        status, page_bytes = _download_bytes_bounded(
+            page_url,
+            dict(HEADERS),
+            timeout_sec,
+            max_page_bytes,
+            "VPNBook OpenVPN page",
+        )
+        if status != 200 or not page_bytes:
+            print(f"VPNBook: OpenVPN page returned HTTP {status}; skipping.")
+            return candidates
+
+        html = page_bytes.decode("utf-8", errors="ignore")
+        username, password = _extract_vpnbook_credentials(html)
+        if not username or not password:
+            print("VPNBook: could not extract live username/password; failing closed.")
+            return candidates
+
+        servers = _extract_vpnbook_servers(html)
+        if not servers:
+            print("VPNBook: no OpenVPN servers discovered on page.")
+            return candidates
+
+        tasks = [(srv, proto) for srv in servers for proto in protocols]
+
+        def _fetch_one(task):
+            srv, proto = task
+            query = f"hostname={quote(srv['hostname'], safe='')}&protocol={quote(proto, safe='')}"
+            if srv["ip"]:
+                query += f"&ip={quote(srv['ip'], safe='')}"
+            sep = "&" if "?" in api_url else "?"
+            profile_url = f"{api_url}{sep}{query}"
+            p_status = 0
+            payload = None
+            for attempt in range(3):
+                try:
+                    p_status, payload = _download_bytes_bounded(
+                        profile_url,
+                        dict(HEADERS),
+                        timeout_sec,
+                        MAX_OVPN_BYTES,
+                        f"VPNBook profile {srv['hostname']}/{proto}",
+                    )
+                except Exception:
+                    return None
+                if p_status == 200 and payload:
+                    break
+                if p_status in {429, 500, 502, 503, 504} and attempt < 2:
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                return None
+            if p_status != 200 or not payload:
+                return None
+            text = _normalize_ovpn_remote_port(
+                payload.decode("utf-8-sig", errors="ignore")
+                .replace("\x00", "")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
+            if not _looks_like_ovpn_config(text):
+                return None
+            return srv, text
+
+        if max_workers == 1 or len(tasks) <= 1:
+            results = [_fetch_one(t) for t in tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                results = list(executor.map(_fetch_one, tasks))
+
+        seen_endpoints = set()
+        for result in results:
+            if not result:
+                continue
+            srv, ovpn_text = result
+            host, port, proto = _parse_ovpn_raw_endpoint(ovpn_text)
+            if not host or not port:
+                continue
+            ep_key = (host, port, proto)
+            if ep_key in seen_endpoints:
+                continue
+            seen_endpoints.add(ep_key)
+
+            candidates.append({
+                "speed_mbps": 0.0,
+                "ovpn_text": ovpn_text,
+                "country": srv["country"],
+                "country_code": srv["country_code"],
+                "source": "vpnbook",
+                "username": username,
+                "password": password,
+                "requires_auth": True,
+                "publishable": True,
+            })
+
+        print(f"VPNBook: collected {len(candidates)} OpenVPN profiles ({len(servers)} servers)")
+    except Exception as exc:
+        print(f"VPNBook Error: {exc}")
+    return candidates
+
 
 
 

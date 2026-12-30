@@ -89,6 +89,25 @@ def parse_openvpn_log_telemetry(log_text: str) -> dict:
     }
 
 
+def _has_fatal_openvpn_error(log_text: str) -> bool:
+    """Detect fatal OpenVPN handshake/config errors while ignoring non-fatal [PUSH-OPTIONS] warnings."""
+    if not log_text:
+        return False
+    fatal_markers = (
+        "AUTH_FAILED",
+        "Exiting due to fatal error",
+        "VERIFY ERROR",
+        "TLS Error",
+        "Connection refused",
+    )
+    if any(marker in log_text for marker in fatal_markers):
+        return True
+    for line in log_text.splitlines():
+        if "Options error" in line and "[PUSH-OPTIONS]" not in line:
+            return True
+    return False
+
+
 def has_public_ipv6_in_addr_output(stdout: str) -> bool:
     """Return True only if ip -6 addr output contains a publicly routable global IPv6 address."""
     for match in re.finditer(r"\binet6\s+([0-9a-fA-F:]+)(?:/\d+)?", stdout or ""):
@@ -277,11 +296,7 @@ def run_openvpn_end_to_end(item: dict):
                         final_log_text = log_text
                         handshake_ms = max(1, int((time.monotonic() - handshake_start) * 1000))
                         break
-                    failure_markers = (
-                        "AUTH_FAILED", "Exiting due to fatal error", "Options error",
-                        "VERIFY ERROR", "TLS Error", "Connection refused",
-                    )
-                    if any(marker in log_text for marker in failure_markers):
+                    if _has_fatal_openvpn_error(log_text):
                         log_tail = " | ".join(
                             line.strip() for line in log_text.splitlines()[-8:] if line.strip()
                         )
@@ -746,7 +761,13 @@ def run_end_to_end_checks(
                 f"attempted candidate(s) failed. Reason: {'; '.join(stats['reasons'][:4]) or 'no candidates'}"
             )
 
-    expected = {"vpngate": "VPNGate", "riseup": "RiseupVPN", "coopvpn": "CoopVPN", "autoovpn": "AutoOVPN"}
+    expected = {
+        "vpngate": "VPNGate",
+        "riseup": "RiseupVPN",
+        "coopvpn": "CoopVPN",
+        "autoovpn": "AutoOVPN",
+        "vpnbook": "VPNBook",
+    }
     for source, label in expected.items():
         for proto in ("tcp", "udp"):
             if (source, proto) not in grouped:
