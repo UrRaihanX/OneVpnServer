@@ -76,6 +76,8 @@ def _infer_source_from_id(server_id: str) -> str:
         return "coopvpn"
     if sid.startswith("autoovpn_"):
         return "autoovpn"
+    if sid.startswith("vpnbook_"):
+        return "vpnbook"
     return "vpngate"
 
 
