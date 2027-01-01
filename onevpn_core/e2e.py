@@ -767,6 +767,7 @@ def run_end_to_end_checks(
         "coopvpn": "CoopVPN",
         "autoovpn": "AutoOVPN",
         "vpnbook": "VPNBook",
+        "vpngateserver": "VPNGateServer",
     }
     for source, label in expected.items():
         for proto in ("tcp", "udp"):

@@ -19,7 +19,14 @@ from .history import (
 from .net import extract_server_endpoint, pin_remote_ip, pre_resolve_candidate_hosts
 from .ovpn import extract_ovpn_cert_expiry, patch_ovpn_config
 from .probing import filter_max_ping_servers, process_server
-from .providers import fetch_autoovpn, fetch_coopvpn, fetch_riseup, fetch_vpnbook, fetch_vpngate
+from .providers import (
+    fetch_autoovpn,
+    fetch_coopvpn,
+    fetch_riseup,
+    fetch_vpnbook,
+    fetch_vpngate,
+    fetch_vpngateserver,
+)
 
 
 def _candidate_dedup_rank(item: dict, source_priority: dict, now_unix: int) -> tuple:
@@ -39,7 +46,14 @@ def _candidate_dedup_rank(item: dict, source_priority: dict, now_unix: int) -> t
 def deduplicate_candidates(raw_candidates):
     """Keep one record per endpoint, preferring valid certificates, approved providers, and higher throughput."""
     pre_resolve_candidate_hosts(raw_candidates)
-    source_priority = {"vpngate": 0, "riseup": 1, "coopvpn": 2, "autoovpn": 3, "vpnbook": 4}
+    source_priority = {
+        "vpngate": 0,
+        "riseup": 1,
+        "coopvpn": 2,
+        "autoovpn": 3,
+        "vpnbook": 4,
+        "vpngateserver": 5,
+    }
     now_unix = int(time.time())
     unique_map = {}
     rank_map = {}
@@ -78,6 +92,7 @@ def main():
         ("CoopVPN", fetch_coopvpn),
         ("AutoOVPN", fetch_autoovpn),
         ("VPNBook", fetch_vpnbook),
+        ("VPNGateServer", fetch_vpngateserver),
     ]
     for source_name, fetcher in source_fetchers:
         try:
@@ -148,6 +163,7 @@ def main():
                 ("CoopVPN", "coopvpn"),
                 ("AutoOVPN", "autoovpn"),
                 ("VPNBook", "vpnbook"),
+                ("VPNGateServer", "vpngateserver"),
             )
         )
     )

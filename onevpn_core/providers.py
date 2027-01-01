@@ -1,4 +1,4 @@
-"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, CoopVPN LEAP v5, AutoOVPN 9xN/auto-ovpn, and VPNBook)."""
+"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, CoopVPN LEAP v5, AutoOVPN 9xN/auto-ovpn, VPNBook, and VPNGate-Server Ryaan066/VPNGate-Server)."""
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +30,12 @@ from .config import (
     VPNBOOK_PAGE_URL,
     VPNBOOK_PROTOCOLS,
     VPNBOOK_TIMEOUT_SECONDS,
+    VPNGATESERVER_BRANCH,
+    VPNGATESERVER_MAX_ARCHIVE_BYTES,
+    VPNGATESERVER_MAX_SERVERS,
+    VPNGATESERVER_REPO,
+    VPNGATESERVER_SUBDIR,
+    VPNGATESERVER_TIMEOUT_SECONDS,
 )
 from .net import is_routable_ipv4, normalize_country_code
 
@@ -840,6 +846,104 @@ def fetch_autoovpn():
         print(f"AutoOVPN ({owner}/{repo}): collected {len(candidates)} OpenVPN profiles")
     except Exception as exc:
         print(f"AutoOVPN Error: {exc}")
+    return candidates
+
+
+def _is_valid_github_branch(branch: str) -> bool:
+    raw = str(branch or "").strip()
+    if not raw or not re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", raw):
+        return False
+    if ".." in raw or raw.startswith("/") or raw.endswith("/") or "//" in raw:
+        return False
+    return not any(seg in {"", ".", ".."} for seg in raw.split("/"))
+
+
+def _matches_archive_subdir(member_name: str, subdir: str) -> bool:
+    clean_subdir = str(subdir or "").strip().strip("/").lower()
+    if not clean_subdir:
+        return True
+    norm = str(member_name or "").replace("\\", "/").lstrip("/").lower()
+    prefix = f"{clean_subdir}/"
+    if norm.startswith(prefix):
+        return True
+    if "/" in norm:
+        rel = norm.split("/", 1)[1]
+        if rel.startswith(prefix):
+            return True
+    return False
+
+
+def fetch_vpngateserver():
+    """Fetch OpenVPN profiles from the public Ryaan066/VPNGate-Server configs/ovpn branch archive."""
+    candidates = []
+    repo_spec = str(os.environ.get("VPNGATESERVER_REPO", VPNGATESERVER_REPO) or "").strip()
+    parsed = _parse_github_repo_spec(repo_spec)
+    if parsed is None:
+        print(f"VPNGateServer: invalid VPNGATESERVER_REPO {repo_spec!r}; skipping.")
+        return candidates
+
+    branch = str(os.environ.get("VPNGATESERVER_BRANCH", VPNGATESERVER_BRANCH) or "").strip()
+    if not _is_valid_github_branch(branch):
+        print(f"VPNGateServer: invalid VPNGATESERVER_BRANCH {branch!r}; skipping.")
+        return candidates
+
+    subdir = str(os.environ.get("VPNGATESERVER_SUBDIR", VPNGATESERVER_SUBDIR) or "").strip().strip("/")
+    owner, repo = parsed
+
+    try:
+        raw_max_servers = str(os.environ.get("VPNGATESERVER_MAX_SERVERS", "") or "").strip()
+        max_servers = max(1, int(raw_max_servers or VPNGATESERVER_MAX_SERVERS))
+        raw_max_archive = str(os.environ.get("VPNGATESERVER_MAX_ARCHIVE_BYTES", "") or "").strip()
+        max_archive_bytes = max(MAX_OVPN_BYTES, int(raw_max_archive or VPNGATESERVER_MAX_ARCHIVE_BYTES))
+        raw_timeout = str(os.environ.get("VPNGATESERVER_TIMEOUT_SECONDS", "") or "").strip()
+        timeout_sec = max(5.0, float(raw_timeout or VPNGATESERVER_TIMEOUT_SECONDS))
+
+        zip_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{branch}"
+        status, zip_bytes = _download_bytes_bounded(
+            zip_url,
+            dict(HEADERS),
+            timeout_sec,
+            max_archive_bytes,
+            f"VPNGateServer archive {owner}/{repo}@{branch}",
+        )
+        if status != 200 or not zip_bytes:
+            print(f"VPNGateServer: could not download archive from {owner}/{repo}@{branch} (HTTP {status}).")
+            return candidates
+
+        entries = sorted(
+            _extract_ovpn_entries_from_bytes(zip_bytes, f"{repo}.zip"),
+            key=lambda item: _natural_filename_sort_key(item[0]),
+        )
+        seen_endpoints = set()
+        for member_name, _, ovpn_text in entries:
+            if subdir and not _matches_archive_subdir(member_name, subdir):
+                continue
+            host, port, proto = _parse_ovpn_raw_endpoint(ovpn_text)
+            if not host or not port:
+                continue
+            ep_key = (host, port, proto)
+            if ep_key in seen_endpoints:
+                continue
+            seen_endpoints.add(ep_key)
+
+            requires_auth, username, password = _detect_ovpn_auth(ovpn_text, upstream_name=f"{owner}/{repo}")
+            candidates.append({
+                "speed_mbps": 0.0,
+                "ovpn_text": ovpn_text,
+                "country": "Unknown",
+                "country_code": _infer_country_code_from_filename(member_name),
+                "source": "vpngateserver",
+                "username": username,
+                "password": password,
+                "requires_auth": requires_auth,
+                "publishable": True,
+            })
+            if len(candidates) >= max_servers:
+                break
+
+        print(f"VPNGateServer ({owner}/{repo}@{branch}): collected {len(candidates)} OpenVPN profiles")
+    except Exception as exc:
+        print(f"VPNGateServer Error: {exc}")
     return candidates
 
 

@@ -46,7 +46,7 @@ test("formatStatusReport, formatTopServers, and formatCountries summarize live m
     [{ status: "completed", conclusion: "success" }]
   );
   assert.match(status, /Total Live Servers: 2 \(2 countries\)/);
-  assert.match(status, /VPNGate=1, RiseupVPN=1, CoopVPN=0, AutoOVPN=0, VPNBook=0/);
+  assert.match(status, /VPNGate=1, RiseupVPN=1, CoopVPN=0, AutoOVPN=0, VPNBook=0, VPNGateServer=0/);
   assert.match(status, /TCP=1, UDP=1/);
   assert.match(status, /E2E Verified: 1\/2/);
 
