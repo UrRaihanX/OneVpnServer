@@ -30,7 +30,7 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>189</h1>
+      <h1>186</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
@@ -40,13 +40,13 @@ A simple, community-driven collection of OpenVPN server configurations from mult
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>48</h1>
-      <sub>25.4% of total</sub>
+      <h1>46</h1>
+      <sub>24.7% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>141</h1>
-      <sub>74.6% of total</sub>
+      <h1>140</h1>
+      <sub>75.3% of total</sub>
     </td>
   </tr>
 </table>
@@ -60,23 +60,23 @@ The table below shows how the current server collection is distributed across co
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
 | 1 | 🇯🇵 Japan | **58** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇰🇷 South Korea | **57** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
+| 2 | 🇰🇷 South Korea | **56** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱` |
 | 3 | 🇫🇷 France | **27** | `▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱` |
-| 4 | 🇨🇦 Canada | **11** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 5 | 🇺🇸 United States | **11** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 4 | 🇺🇸 United States | **11** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 5 | 🇨🇦 Canada | **10** | `▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 6 | 🇬🇧 United Kingdom | **7** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 7 | 🇳🇱 The Netherlands | **6** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 8 | 🇩🇪 Germany | **5** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 9 | 🇹🇭 Thailand | **5** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 9 | 🇹🇭 Thailand | **4** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 10 | 🇻🇳 Vietnam | **2** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 
 ## 🔀 Protocol Overview
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 141 | 74.6% |
-| 🔵 **UDP** | 48 | 25.4% |
-| **Total** | **189** | **100%** |
+| 🟣 **TCP** | 140 | 75.3% |
+| 🔵 **UDP** | 46 | 24.7% |
+| **Total** | **186** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
