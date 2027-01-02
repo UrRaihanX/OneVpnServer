@@ -1,4 +1,4 @@
-"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, CoopVPN LEAP v5, AutoOVPN 9xN/auto-ovpn, VPNBook, and ServerSource Ryaan066/ServerSource)."""
+"""Approved VPN provider collectors (VPNGate CSV, RiseupVPN LEAP v3, CoopVPN LEAP v5, AutoOVPN 9xN/auto-ovpn, VPNBook, and VpnSource Ryaan066/Vpn-Source)."""
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -24,18 +24,18 @@ from .config import (
     MAX_OVPN_BYTES,
     PROTO_RE,
     REMOTE_RE,
-    SERVERSOURCE_BRANCH,
-    SERVERSOURCE_MAX_ARCHIVE_BYTES,
-    SERVERSOURCE_MAX_SERVERS,
-    SERVERSOURCE_REPO,
-    SERVERSOURCE_SUBDIR,
-    SERVERSOURCE_TIMEOUT_SECONDS,
     VPNBOOK_API_URL,
     VPNBOOK_MAX_PAGE_BYTES,
     VPNBOOK_MAX_WORKERS,
     VPNBOOK_PAGE_URL,
     VPNBOOK_PROTOCOLS,
     VPNBOOK_TIMEOUT_SECONDS,
+    VPNSOURCE_BRANCH,
+    VPNSOURCE_MAX_ARCHIVE_BYTES,
+    VPNSOURCE_MAX_SERVERS,
+    VPNSOURCE_REPO,
+    VPNSOURCE_SUBDIR,
+    VPNSOURCE_TIMEOUT_SECONDS,
 )
 from .net import is_routable_ipv4, normalize_country_code
 
@@ -873,30 +873,30 @@ def _matches_archive_subdir(member_name: str, subdir: str) -> bool:
     return False
 
 
-def fetch_serversource():
-    """Fetch OpenVPN profiles from the public Ryaan066/ServerSource configs/ovpn branch archive."""
+def fetch_vpnsource():
+    """Fetch OpenVPN profiles from the public Ryaan066/Vpn-Source Config-Source/Configs archive."""
     candidates = []
-    repo_spec = str(os.environ.get("SERVERSOURCE_REPO", SERVERSOURCE_REPO) or "").strip()
+    repo_spec = str(os.environ.get("VPNSOURCE_REPO", VPNSOURCE_REPO) or "").strip()
     parsed = _parse_github_repo_spec(repo_spec)
     if parsed is None:
-        print(f"ServerSource: invalid SERVERSOURCE_REPO {repo_spec!r}; skipping.")
+        print(f"VpnSource: invalid VPNSOURCE_REPO {repo_spec!r}; skipping.")
         return candidates
 
-    branch = str(os.environ.get("SERVERSOURCE_BRANCH", SERVERSOURCE_BRANCH) or "").strip()
+    branch = str(os.environ.get("VPNSOURCE_BRANCH", VPNSOURCE_BRANCH) or "").strip()
     if not _is_valid_github_branch(branch):
-        print(f"ServerSource: invalid SERVERSOURCE_BRANCH {branch!r}; skipping.")
+        print(f"VpnSource: invalid VPNSOURCE_BRANCH {branch!r}; skipping.")
         return candidates
 
-    subdir = str(os.environ.get("SERVERSOURCE_SUBDIR", SERVERSOURCE_SUBDIR) or "").strip().strip("/")
+    subdir = str(os.environ.get("VPNSOURCE_SUBDIR", VPNSOURCE_SUBDIR) or "").strip().strip("/")
     owner, repo = parsed
 
     try:
-        raw_max_servers = str(os.environ.get("SERVERSOURCE_MAX_SERVERS", "") or "").strip()
-        max_servers = max(0, int(raw_max_servers if raw_max_servers != "" else SERVERSOURCE_MAX_SERVERS))
-        raw_max_archive = str(os.environ.get("SERVERSOURCE_MAX_ARCHIVE_BYTES", "") or "").strip()
-        max_archive_bytes = max(MAX_OVPN_BYTES, int(raw_max_archive or SERVERSOURCE_MAX_ARCHIVE_BYTES))
-        raw_timeout = str(os.environ.get("SERVERSOURCE_TIMEOUT_SECONDS", "") or "").strip()
-        timeout_sec = max(5.0, float(raw_timeout or SERVERSOURCE_TIMEOUT_SECONDS))
+        raw_max_servers = str(os.environ.get("VPNSOURCE_MAX_SERVERS", "") or "").strip()
+        max_servers = max(0, int(raw_max_servers if raw_max_servers != "" else VPNSOURCE_MAX_SERVERS))
+        raw_max_archive = str(os.environ.get("VPNSOURCE_MAX_ARCHIVE_BYTES", "") or "").strip()
+        max_archive_bytes = max(MAX_OVPN_BYTES, int(raw_max_archive or VPNSOURCE_MAX_ARCHIVE_BYTES))
+        raw_timeout = str(os.environ.get("VPNSOURCE_TIMEOUT_SECONDS", "") or "").strip()
+        timeout_sec = max(5.0, float(raw_timeout or VPNSOURCE_TIMEOUT_SECONDS))
 
         zip_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{branch}"
         status, zip_bytes = _download_bytes_bounded(
@@ -904,10 +904,10 @@ def fetch_serversource():
             dict(HEADERS),
             timeout_sec,
             max_archive_bytes,
-            f"ServerSource archive {owner}/{repo}@{branch}",
+            f"VpnSource archive {owner}/{repo}@{branch}",
         )
         if status != 200 or not zip_bytes:
-            print(f"ServerSource: could not download archive from {owner}/{repo}@{branch} (HTTP {status}).")
+            print(f"VpnSource: could not download archive from {owner}/{repo}@{branch} (HTTP {status}).")
             return candidates
 
         entries = sorted(
@@ -932,7 +932,7 @@ def fetch_serversource():
                 "ovpn_text": ovpn_text,
                 "country": "Unknown",
                 "country_code": _infer_country_code_from_filename(member_name),
-                "source": "serversource",
+                "source": "vpnsource",
                 "username": username,
                 "password": password,
                 "requires_auth": requires_auth,
@@ -941,9 +941,9 @@ def fetch_serversource():
             if max_servers > 0 and len(candidates) >= max_servers:
                 break
 
-        print(f"ServerSource ({owner}/{repo}@{branch}): collected {len(candidates)} OpenVPN profiles")
+        print(f"VpnSource ({owner}/{repo}@{branch}): collected {len(candidates)} OpenVPN profiles")
     except Exception as exc:
-        print(f"ServerSource Error: {exc}")
+        print(f"VpnSource Error: {exc}")
     return candidates
 
 
