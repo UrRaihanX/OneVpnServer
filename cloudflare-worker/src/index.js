@@ -148,7 +148,7 @@ export function formatStatusReport(meta, updateRuns, pruneRuns, nowMs = Date.now
   const coopvpn = servers.filter(s => String(s.source || "").toLowerCase() === "coopvpn").length;
   const autoovpn = servers.filter(s => String(s.source || "").toLowerCase() === "autoovpn").length;
   const vpnbook = servers.filter(s => String(s.source || "").toLowerCase() === "vpnbook").length;
-  const vpngateserver = servers.filter(s => String(s.source || "").toLowerCase() === "vpngateserver").length;
+  const serversource = servers.filter(s => String(s.source || "").toLowerCase() === "serversource").length;
   const tcp = servers.filter(s => String(s.protocol || "").toLowerCase() === "tcp").length;
   const udp = servers.filter(s => String(s.protocol || "").toLowerCase() === "udp").length;
   const verified = servers.filter(s => s.e2e_verified === true).length;
@@ -171,7 +171,7 @@ export function formatStatusReport(meta, updateRuns, pruneRuns, nowMs = Date.now
   const lines = [
     "OneVPN Live Server Status",
     `Total Live Servers: ${total} (${countries} countries)`,
-    `Sources: VPNGate=${vpngate}, RiseupVPN=${riseup}, CoopVPN=${coopvpn}, AutoOVPN=${autoovpn}, VPNBook=${vpnbook}, VPNGateServer=${vpngateserver}`,
+    `Sources: VPNGate=${vpngate}, RiseupVPN=${riseup}, CoopVPN=${coopvpn}, AutoOVPN=${autoovpn}, VPNBook=${vpnbook}, ServerSource=${serversource}`,
     `Protocols: TCP=${tcp}, UDP=${udp}`,
     `E2E Verified: ${verified}/${total}`,
     `Data Age: ${ageStr}`,

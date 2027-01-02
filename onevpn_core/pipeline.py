@@ -23,9 +23,9 @@ from .providers import (
     fetch_autoovpn,
     fetch_coopvpn,
     fetch_riseup,
+    fetch_serversource,
     fetch_vpnbook,
     fetch_vpngate,
-    fetch_vpngateserver,
 )
 
 
@@ -52,7 +52,7 @@ def deduplicate_candidates(raw_candidates):
         "coopvpn": 2,
         "autoovpn": 3,
         "vpnbook": 4,
-        "vpngateserver": 5,
+        "serversource": 5,
     }
     now_unix = int(time.time())
     unique_map = {}
@@ -92,7 +92,7 @@ def main():
         ("CoopVPN", fetch_coopvpn),
         ("AutoOVPN", fetch_autoovpn),
         ("VPNBook", fetch_vpnbook),
-        ("VPNGateServer", fetch_vpngateserver),
+        ("ServerSource", fetch_serversource),
     ]
     for source_name, fetcher in source_fetchers:
         try:
@@ -163,7 +163,7 @@ def main():
                 ("CoopVPN", "coopvpn"),
                 ("AutoOVPN", "autoovpn"),
                 ("VPNBook", "vpnbook"),
-                ("VPNGateServer", "vpngateserver"),
+                ("ServerSource", "serversource"),
             )
         )
     )

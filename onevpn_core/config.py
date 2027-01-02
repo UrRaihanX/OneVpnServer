@@ -110,7 +110,7 @@ GEO_MAX_RETRIES = int(os.environ.get("GEO_MAX_RETRIES", "4"))
 GEO_MIN_INTERVAL = float(os.environ.get("GEO_MIN_INTERVAL", "4.2"))
 
 MAX_OVPN_BYTES = 256 * 1024
-APPROVED_SOURCES = frozenset({"vpngate", "riseup", "coopvpn", "autoovpn", "vpnbook", "vpngateserver"})
+APPROVED_SOURCES = frozenset({"vpngate", "riseup", "coopvpn", "autoovpn", "vpnbook", "serversource"})
 SHARED_INFRA_SOURCES = frozenset({"riseup", "coopvpn"})
 CONFIG_PATH_RE = re.compile(r"^configs/[A-Za-z0-9._-]+\.ovpn$")
 
@@ -119,12 +119,12 @@ AUTOOVPN_MAX_SERVERS = int(os.environ.get("AUTOOVPN_MAX_SERVERS", "120"))
 AUTOOVPN_MAX_ARCHIVE_BYTES = int(os.environ.get("AUTOOVPN_MAX_ARCHIVE_BYTES", str(25 * 1024 * 1024)))
 AUTOOVPN_TIMEOUT_SECONDS = float(os.environ.get("AUTOOVPN_TIMEOUT_SECONDS", "30"))
 
-VPNGATESERVER_REPO = os.environ.get("VPNGATESERVER_REPO", "Ryaan066/VPNGate-Server").strip()
-VPNGATESERVER_BRANCH = os.environ.get("VPNGATESERVER_BRANCH", "configs/ovpn").strip()
-VPNGATESERVER_SUBDIR = os.environ.get("VPNGATESERVER_SUBDIR", "ovpn").strip().strip("/")
-VPNGATESERVER_MAX_SERVERS = int(os.environ.get("VPNGATESERVER_MAX_SERVERS", "300"))
-VPNGATESERVER_MAX_ARCHIVE_BYTES = int(os.environ.get("VPNGATESERVER_MAX_ARCHIVE_BYTES", str(25 * 1024 * 1024)))
-VPNGATESERVER_TIMEOUT_SECONDS = float(os.environ.get("VPNGATESERVER_TIMEOUT_SECONDS", "30"))
+SERVERSOURCE_REPO = os.environ.get("SERVERSOURCE_REPO", "Ryaan066/ServerSource").strip()
+SERVERSOURCE_BRANCH = os.environ.get("SERVERSOURCE_BRANCH", "configs/ovpn").strip()
+SERVERSOURCE_SUBDIR = os.environ.get("SERVERSOURCE_SUBDIR", "ovpn").strip().strip("/")
+SERVERSOURCE_MAX_SERVERS = int(os.environ.get("SERVERSOURCE_MAX_SERVERS", "500"))
+SERVERSOURCE_MAX_ARCHIVE_BYTES = int(os.environ.get("SERVERSOURCE_MAX_ARCHIVE_BYTES", str(25 * 1024 * 1024)))
+SERVERSOURCE_TIMEOUT_SECONDS = float(os.environ.get("SERVERSOURCE_TIMEOUT_SECONDS", "30"))
 
 VPNBOOK_PAGE_URL = os.environ.get("VPNBOOK_PAGE_URL", "https://www.vpnbook.com/freevpn/openvpn").strip()
 VPNBOOK_API_URL = os.environ.get("VPNBOOK_API_URL", "https://www.vpnbook.com/api/openvpn").strip()

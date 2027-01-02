@@ -78,8 +78,8 @@ def _infer_source_from_id(server_id: str) -> str:
         return "autoovpn"
     if sid.startswith("vpnbook_"):
         return "vpnbook"
-    if sid.startswith("vpngateserver_"):
-        return "vpngateserver"
+    if sid.startswith("serversource_"):
+        return "serversource"
     return "vpngate"
 
 
