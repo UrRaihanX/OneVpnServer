@@ -892,7 +892,7 @@ def fetch_serversource():
 
     try:
         raw_max_servers = str(os.environ.get("SERVERSOURCE_MAX_SERVERS", "") or "").strip()
-        max_servers = max(1, int(raw_max_servers or SERVERSOURCE_MAX_SERVERS))
+        max_servers = max(0, int(raw_max_servers if raw_max_servers != "" else SERVERSOURCE_MAX_SERVERS))
         raw_max_archive = str(os.environ.get("SERVERSOURCE_MAX_ARCHIVE_BYTES", "") or "").strip()
         max_archive_bytes = max(MAX_OVPN_BYTES, int(raw_max_archive or SERVERSOURCE_MAX_ARCHIVE_BYTES))
         raw_timeout = str(os.environ.get("SERVERSOURCE_TIMEOUT_SECONDS", "") or "").strip()
@@ -938,7 +938,7 @@ def fetch_serversource():
                 "requires_auth": requires_auth,
                 "publishable": True,
             })
-            if len(candidates) >= max_servers:
+            if max_servers > 0 and len(candidates) >= max_servers:
                 break
 
         print(f"ServerSource ({owner}/{repo}@{branch}): collected {len(candidates)} OpenVPN profiles")

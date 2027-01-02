@@ -110,6 +110,22 @@ class ServerSourceProviderTests(unittest.TestCase):
                 "SERVERSOURCE_REPO": "Ryaan066/ServerSource",
                 "SERVERSOURCE_BRANCH": "configs/ovpn",
                 "SERVERSOURCE_SUBDIR": "ovpn",
+                "SERVERSOURCE_MAX_SERVERS": "0",
+                "SERVERSOURCE_MAX_ARCHIVE_BYTES": "",
+                "SERVERSOURCE_TIMEOUT_SECONDS": "",
+            },
+            clear=False,
+        ), mock.patch.object(fetch_servers.requests, "get", return_value=zip_resp):
+            result_unlimited = fetch_servers.fetch_serversource()
+
+        self.assertEqual(len(result_unlimited), 2)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SERVERSOURCE_REPO": "Ryaan066/ServerSource",
+                "SERVERSOURCE_BRANCH": "configs/ovpn",
+                "SERVERSOURCE_SUBDIR": "ovpn",
                 "SERVERSOURCE_MAX_SERVERS": "1",
                 "SERVERSOURCE_MAX_ARCHIVE_BYTES": "",
                 "SERVERSOURCE_TIMEOUT_SECONDS": "",
