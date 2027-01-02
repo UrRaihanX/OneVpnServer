@@ -30,7 +30,7 @@ A simple, community-driven collection of OpenVPN server configurations from mult
   <tr>
     <td align="center" width="25%">
       <sub><b>TOTAL SERVERS</b></sub><br/>
-      <h1>265</h1>
+      <h1>259</h1>
       <sub>Available configurations</sub>
     </td>
     <td align="center" width="25%">
@@ -40,13 +40,13 @@ A simple, community-driven collection of OpenVPN server configurations from mult
     </td>
     <td align="center" width="25%">
       <sub><b>UDP SERVERS</b></sub><br/>
-      <h1>60</h1>
-      <sub>22.6% of total</sub>
+      <h1>59</h1>
+      <sub>22.8% of total</sub>
     </td>
     <td align="center" width="25%">
       <sub><b>TCP SERVERS</b></sub><br/>
-      <h1>205</h1>
-      <sub>77.4% of total</sub>
+      <h1>200</h1>
+      <sub>77.2% of total</sub>
     </td>
   </tr>
 </table>
@@ -59,15 +59,15 @@ The table below shows how the current server collection is distributed across co
 
 | # | Country | Servers | Distribution |
 |:--:|:--|--:|:--|
-| 1 | 🇯🇵 Japan | **99** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
-| 2 | 🇰🇷 South Korea | **74** | `▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱` |
+| 1 | 🇯🇵 Japan | **97** | `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰` |
+| 2 | 🇰🇷 South Korea | **71** | `▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱` |
 | 3 | 🇫🇷 France | **27** | `▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 4 | 🇨🇦 Canada | **11** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 5 | 🇺🇸 United States | **10** | `▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 6 | 🇬🇧 United Kingdom | **8** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 7 | 🇻🇳 Vietnam | **8** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 8 | 🇹🇭 Thailand | **7** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
-| 9 | 🇩🇪 Germany | **6** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 8 | 🇩🇪 Germany | **6** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
+| 9 | 🇹🇭 Thailand | **6** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 10 | 🇳🇱 The Netherlands | **6** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 11 | 🇧🇾 Belarus | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
 | 12 | 🇨🇴 Colombia | **1** | `▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱` |
@@ -83,9 +83,9 @@ The table below shows how the current server collection is distributed across co
 
 | Protocol | Servers | Share |
 |:--|--:|--:|
-| 🟣 **TCP** | 205 | 77.4% |
-| 🔵 **UDP** | 60 | 22.6% |
-| **Total** | **265** | **100%** |
+| 🟣 **TCP** | 200 | 77.2% |
+| 🔵 **UDP** | 59 | 22.8% |
+| **Total** | **259** | **100%** |
 
 <sub>Protocol percentages are calculated from the server records in the latest published metadata.</sub>
 
