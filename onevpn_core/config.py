@@ -7,14 +7,14 @@ import threading
 
 HEALTH_CHECK_TIMEOUT = float(os.environ.get("HEALTH_CHECK_TIMEOUT", "2.0"))
 HEALTH_PROBE_SAMPLES = int(os.environ.get("HEALTH_PROBE_SAMPLES", "3"))
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "30"))
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "50"))
 MIN_SERVERS_THRESHOLD = int(os.environ.get("MIN_SERVERS_THRESHOLD", "5"))
 MIN_SERVER_RETENTION_RATIO = float(os.environ.get("MIN_SERVER_RETENTION_RATIO", "0.45"))
 PROVIDER_WIPEOUT_MIN_PREV = int(os.environ.get("PROVIDER_WIPEOUT_MIN_PREV", "5"))
 DROP_GUARD_MAX_STALE_SECONDS = int(os.environ.get("DROP_GUARD_MAX_STALE_SECONDS", "10800"))
 ALLOW_LARGE_SERVER_DROP = os.environ.get("ALLOW_LARGE_SERVER_DROP", "0").strip().lower() in {"1", "true", "yes"}
 MAX_PING_MS = int(os.environ.get("MAX_PING_MS", "800"))
-E2E_MAX_WORKERS = int(os.environ.get("E2E_MAX_WORKERS", "10"))
+E2E_MAX_WORKERS = int(os.environ.get("E2E_MAX_WORKERS", "50"))
 E2E_TIME_BUDGET_SECONDS = float(os.environ.get("E2E_TIME_BUDGET_SECONDS", "360"))
 E2E_HANDSHAKE_TIMEOUT_SECONDS = float(os.environ.get("E2E_HANDSHAKE_TIMEOUT_SECONDS", "22"))
 E2E_MAX_TESTS_PER_GROUP = int(os.environ.get("E2E_MAX_TESTS_PER_GROUP", "0"))

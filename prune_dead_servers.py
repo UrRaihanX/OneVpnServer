@@ -21,7 +21,7 @@ import time
 
 import fetch_servers
 
-PRUNE_MAX_WORKERS = int(os.environ.get("PRUNE_MAX_WORKERS", "30"))
+PRUNE_MAX_WORKERS = int(os.environ.get("PRUNE_MAX_WORKERS", "50"))
 MIN_SERVERS_THRESHOLD = int(os.environ.get("MIN_SERVERS_THRESHOLD", str(fetch_servers.MIN_SERVERS_THRESHOLD)))
 MIN_PRUNE_RETENTION_RATIO = float(os.environ.get("MIN_PRUNE_RETENTION_RATIO", "0.50"))
 
